@@ -1,0 +1,6 @@
+{
+  "name": "لو ستوديو",
+  "description": "أداة متكاملة لبناء وتوليد فيديوهات القصص الكرتونية العربية بدقة تزامن الكلمات تحت الثانية وبأسلوب المرجع البصري.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -902,3 +902,89 @@ export function generateSmartUpdateScript(
   return lines.join('\n');
 }
 
+/**
+ * Returns the automatic model fallback chain ordered from strongest free model to lighter fallback.
+ * Users never have to pick a model manually.
+ */
+export function getAutoFallbackModels(
+  providerMode: 'google_ai_studio' | 'freellm_router',
+  routingPolicy: 'best_free_auto' | 'balanced_auto'
+): string[] {
+  if (providerMode === 'freellm_router') {
+    return routingPolicy === 'balanced_auto'
+      ? ['openai/gpt-4o-mini', 'meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free']
+      : ['deepseek/deepseek-chat-v3-0324:free', 'meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free'];
+  }
+  return routingPolicy === 'balanced_auto'
+    ? ['gemini-3.5-flash-lite', 'gemini-2.5-flash', 'gemini-helium']
+    : ['gemini-helium', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+}
+
+/**
+ * Validates and normalizes an OpenAI-compatible base URL for server-side testing/routing.
+ * Blocks non-HTTP(S) schemes, loopback, private LAN ranges, and cloud metadata endpoints.
+ */
+export function validateSafeOpenAIBaseUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'أدخل رابط OpenAI Base URL أولاً.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'صيغة الرابط غير صالحة. مثال: https://openrouter.ai/api/v1' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'يُسمح فقط بروابط http أو https.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'يُمنع تضمين بيانات دخول داخل الرابط.' };
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return { ok: false, error: 'غير مسموح بعناوين محلية أو داخلية (localhost / .local).' };
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    const isPrivate =
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168);
+    if (isPrivate) {
+      return { ok: false, error: 'غير مسموح بعناوين IP خاصة أو داخلية.' };
+    }
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, url: `${parsed.origin}${cleanPath}` };
+}
+
+/**
+ * Strict 4-state classifier for device/tool probes — never fakes connected status.
+ */
+export function classifyToolProbeState(input: {
+  tested: boolean;
+  installed: boolean;
+  linked: boolean;
+  hasError?: boolean;
+}): 'untested' | 'connected' | 'link_error' | 'missing' {
+  if (!input.tested) return 'untested';
+  if (!input.installed) return 'missing';
+  if (input.hasError || !input.linked) return 'link_error';
+  return 'connected';
+}
+
+

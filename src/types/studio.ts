@@ -97,11 +97,13 @@ export interface AudioAssetInfo {
   durationMs: number;
   sampleRate: number;
   objectUrl: string | null;
-  source: 'demo_ref' | 'uploaded' | 'tts_generated';
+  source: 'empty' | 'demo_ref' | 'uploaded' | 'tts_generated';
   envelope: number[];
   mimeType?: string;
   base64Data?: string;
 }
+
+export type ToolCheckState = 'untested' | 'connected' | 'link_error' | 'missing';
 
 export interface SystemToolProbe {
   id: string;
@@ -111,9 +113,36 @@ export interface SystemToolProbe {
   version?: string;
 }
 
+export interface DetailedToolProbe {
+  id: string;
+  name: string;
+  category: 'browser' | 'system' | 'engine' | 'motion' | 'audio' | 'export';
+  state: ToolCheckState;
+  installed: boolean;
+  linked: boolean;
+  detailArabic: string;
+  version?: string;
+  installHint?: string;
+}
+
+export interface ProviderTestResult {
+  providerMode: 'google_ai_studio' | 'freellm_router';
+  state: ToolCheckState;
+  testedAt: string;
+  latencyMs?: number;
+  verifiedModel?: string;
+  fallbackChain?: string[];
+  availableModelsCount?: number;
+  baseUrlUsed?: string;
+  messageArabic: string;
+}
+
 export interface ProviderStatus {
   providerMode: 'google_ai_studio' | 'freellm_router';
   aiReady: boolean;
+  geminiKeyConfigured?: boolean;
+  freellmKeyConfigured?: boolean;
+  defaultFreellmBaseUrl?: string;
   autoSelectedTextModel: string;
   autoSelectedAudioModel: string;
   autoSelectedFastModel: string;
@@ -173,4 +202,14 @@ export interface ProjectState {
   scenes: ShotScene[];
   audio: AudioAssetInfo;
   activeReferenceId: string;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  stage: StudioStage;
+  isDemo?: boolean;
+  state: ProjectState;
 }

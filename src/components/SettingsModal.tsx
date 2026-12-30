@@ -1,7 +1,26 @@
 import { useState } from 'react';
-import { Check, Film, Plus, Trash2, X } from 'lucide-react';
-import type { ProviderStatus, ReferenceProfile } from '../types/studio';
-import { selectAutoModel } from '../utils/studioLogic';
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  CircleDashed,
+  Film,
+  Loader2,
+  Plus,
+  Shield,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  DetailedToolProbe,
+  ProviderStatus,
+  ProviderTestResult,
+  ReferenceProfile,
+  ToolCheckState,
+} from '../types/studio';
+import { getAutoFallbackModels } from '../utils/studioLogic';
 
 interface SettingsModalProps {
   open: boolean;
@@ -10,13 +29,68 @@ interface SettingsModalProps {
   activeReferenceId: string;
   providerMode: 'google_ai_studio' | 'freellm_router';
   routingPolicy: 'best_free_auto' | 'balanced_auto';
+  freellmBaseUrl: string;
   providerStatus: ProviderStatus | null;
+  providerTestResults: Partial<Record<'google_ai_studio' | 'freellm_router', ProviderTestResult>>;
+  testingProvider: 'google_ai_studio' | 'freellm_router' | null;
+  detailedToolProbes: DetailedToolProbe[];
+  toolsProbedAt: string | null;
+  probingTools: boolean;
   onSelectReference: (id: string) => void;
   onUpdateReference: (ref: ReferenceProfile) => void;
   onAddReference: (ref: ReferenceProfile) => void;
   onDeleteReference: (id: string) => void;
   onProviderModeChange: (mode: 'google_ai_studio' | 'freellm_router') => void;
   onRoutingPolicyChange: (policy: 'best_free_auto' | 'balanced_auto') => void;
+  onFreellmBaseUrlChange: (url: string) => void;
+  onTestProvider: (mode: 'google_ai_studio' | 'freellm_router') => Promise<void>;
+  onRunFullToolProbe: () => Promise<void>;
+}
+
+const TOOL_CATEGORY_LABELS: Record<DetailedToolProbe['category'], string> = {
+  browser: 'قدرات المتصفح المباشرة',
+  system: 'أساسيات الجهاز',
+  engine: 'محركات الفيديو والتركيب',
+  motion: 'الحركة والرسوم الكرتونية',
+  audio: 'الصوت والمحاذاة',
+  export: 'التصدير والاستيراد',
+};
+
+function renderStateMeta(state: ToolCheckState) {
+  switch (state) {
+    case 'connected':
+      return {
+        label: 'متصل وجاهز',
+        badgeClass: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+        cardClass: 'border-emerald-500/30 bg-emerald-500/[0.04]',
+        dotClass: 'bg-emerald-500',
+        icon: <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />,
+      };
+    case 'link_error':
+      return {
+        label: 'مشكلة في الربط',
+        badgeClass: 'border-amber-500/35 bg-amber-500/10 text-amber-300',
+        cardClass: 'border-amber-500/30 bg-amber-500/[0.04]',
+        dotClass: 'bg-amber-500',
+        icon: <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />,
+      };
+    case 'missing':
+      return {
+        label: 'غير موجود',
+        badgeClass: 'border-rose-500/35 bg-rose-500/10 text-rose-300',
+        cardClass: 'border-rose-500/30 bg-rose-500/[0.04]',
+        dotClass: 'bg-rose-500',
+        icon: <XCircle className="h-4 w-4 text-rose-400 shrink-0" />,
+      };
+    default:
+      return {
+        label: 'لم يُفحص بعد',
+        badgeClass: 'border-white/10 bg-white/[0.03] text-slate-400',
+        cardClass: 'border-white/[0.07] bg-[#131A26]',
+        dotClass: 'bg-slate-600',
+        icon: <CircleDashed className="h-4 w-4 text-slate-500 shrink-0" />,
+      };
+  }
 }
 
 export function SettingsModal({
@@ -26,20 +100,45 @@ export function SettingsModal({
   activeReferenceId,
   providerMode,
   routingPolicy,
+  freellmBaseUrl,
   providerStatus,
+  providerTestResults,
+  testingProvider,
+  detailedToolProbes,
+  toolsProbedAt,
+  probingTools,
   onSelectReference,
   onUpdateReference,
   onAddReference,
   onDeleteReference,
   onProviderModeChange,
   onRoutingPolicyChange,
+  onFreellmBaseUrlChange,
+  onTestProvider,
+  onRunFullToolProbe,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<'references' | 'api'>('references');
+  const [tab, setTab] = useState<'references' | 'api' | 'tools'>('references');
   const activeRef =
     references.find((r) => r.id === activeReferenceId) || references[0];
-  const autoInfo = selectAutoModel(providerMode, routingPolicy);
+  const fallbackChain = getAutoFallbackModels(providerMode, routingPolicy);
+  const activeTestResult = providerTestResults[providerMode];
+  const activeStateMeta = renderStateMeta(activeTestResult?.state ?? 'untested');
 
   if (!open) return null;
+
+  const connectedCount = detailedToolProbes.filter((t) => t.state === 'connected').length;
+  const linkErrorCount = detailedToolProbes.filter((t) => t.state === 'link_error').length;
+  const missingCount = detailedToolProbes.filter((t) => t.state === 'missing').length;
+  const untestedCount = detailedToolProbes.filter((t) => t.state === 'untested').length;
+
+  const probeCategories: DetailedToolProbe['category'][] = [
+    'browser',
+    'system',
+    'engine',
+    'motion',
+    'audio',
+    'export',
+  ];
 
   const handleCreateCustomRef = () => {
     const newRef: ReferenceProfile = {
@@ -72,12 +171,12 @@ export function SettingsModal({
     >
       <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#131A26] shadow-2xl">
         {/* Modal Header */}
-        <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
-          <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
+          <div className="flex flex-wrap items-center gap-3">
             <h2 className="font-display text-lg font-bold text-white">
-              الإعدادات والمرجع البصري
+              الإعدادات
             </h2>
-            <div className="flex items-center gap-1 rounded-lg bg-[#0B0F17] p-1">
+            <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#0B0F17] p-1">
               <button
                 type="button"
                 onClick={() => setTab('references')}
@@ -98,7 +197,18 @@ export function SettingsModal({
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
-                الربط الذكي التلقائي
+                الربط الذكي واختبار API
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('tools')}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  tab === 'tools'
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                الأدوات وفحص الجهاز
               </button>
             </div>
           </div>
@@ -114,8 +224,8 @@ export function SettingsModal({
         </div>
 
         {/* Modal Body */}
-        <div className="flex-1 overflow-y-auto p-6">
-          {tab === 'references' ? (
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+          {tab === 'references' && (
             <div className="flex flex-col gap-6">
               {/* Profile Selector */}
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -251,7 +361,7 @@ export function SettingsModal({
                           }
                           className="h-9 w-12 cursor-pointer rounded border border-white/15 bg-transparent"
                         />
-                        <span className="font-mono text-xs text-slate-300">
+                        <span className="font-mono text-xs text-slate-300" dir="ltr">
                           {activeRef.accentColor}
                         </span>
                       </div>
@@ -300,7 +410,7 @@ export function SettingsModal({
                         <div className="p-3.5">
                           <div className="flex items-center justify-between text-xs font-bold text-white font-display">
                             <span>{vid.label}</span>
-                            <span className="font-mono font-normal text-slate-400 tabular-nums">
+                            <span className="font-mono font-normal text-slate-400 tabular-nums" dir="ltr">
                               {vid.resolution} · {vid.fps}fps
                             </span>
                           </div>
@@ -314,118 +424,333 @@ export function SettingsModal({
                 </div>
               )}
             </div>
-          ) : (
+          )}
+
+          {tab === 'api' && (
             <div className="flex flex-col gap-5">
+              {/* Honest privacy note for keys */}
+              <div className="flex items-start gap-3 rounded-xl border border-white/10 bg-[#0B0F17] p-4 text-xs text-slate-300 leading-relaxed">
+                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-teal-400" />
+                <p>
+                  لحماية مفاتيحك، لا تُكتب مفاتيح API داخل واجهة المتصفح بل تُحفظ بأمان على الخادم عبر إعدادات <span className="font-mono text-white" dir="ltr">Secrets</span> (<span className="font-mono text-slate-200" dir="ltr">GEMINI_API_KEY</span> لـ Google AI Studio، و<span className="font-mono text-slate-200" dir="ltr">FREELLM_API_KEY</span> لـ FreeLLM). ولا تظهر أي علامة اتصال خضراء إلا بعد تشغيل اختبار فعلي ناجح.
+                </p>
+              </div>
+
+              {/* Provider choice */}
               <div className="rounded-xl border border-white/[0.08] bg-[#0B0F17] p-5">
                 <h3 className="font-display text-base font-bold text-white">
-                  توجيه النماذج التلقائي (الأقوى والأوفر مجاناً)
+                  اختيار المزوّد والتبديل التلقائي بين النماذج المجانية
                 </h3>
-                <p className="mt-1 text-sm text-slate-400 leading-relaxed">
-                  لا يحتاج المستخدم لاختيار اسم النموذج يدوياً. تقوم الأداة تلقائياً باختيار أقوى وأوفر نموذج متاح من المزوّد المتصل عبر الخادم حسب نوع المهمة (كتابة، تفريغ صوتي، توليد صوت، أو إخراج مشاهد).
+                <p className="mt-1 text-xs text-slate-400 leading-relaxed">
+                  لا تختار النموذج يدوياً: تبدأ الأداة بأقوى نموذج مجاني متاح، وإذا لم يستجب أو وصل للحد، تنتقل تلقائياً للنموذج الأخف.
                 </p>
 
-                <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <button
                     type="button"
                     onClick={() => onProviderModeChange('google_ai_studio')}
-                    className={`flex flex-col items-start gap-1 rounded-xl border p-4 text-right transition-colors ${
+                    className={`flex flex-col items-start gap-1.5 rounded-xl border p-4 text-right transition-colors ${
                       providerMode === 'google_ai_studio'
                         ? 'border-amber-500 bg-amber-500/10'
                         : 'border-white/10 bg-[#131A26] hover:border-white/25'
                     }`}
                   >
-                    <span className="font-display text-sm font-bold text-white">
-                      Google AI Studio (موصى به)
-                    </span>
-                    <span className="text-xs text-slate-400">
-                      مربوط تلقائياً عبر خادم التطبيق وإعدادات Secrets
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="font-display text-sm font-bold text-white">
+                        Google AI Studio
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400" dir="ltr">
+                        {providerStatus?.geminiKeyConfigured ? 'مفتاح موجود' : 'بدون مفتاح'}
+                      </span>
+                    </div>
+                    <span className="text-xs text-slate-400 leading-relaxed">
+                      يختار أقوى نموذج مجاني أولاً ثم ينتقل تلقائياً للأخف عند الحاجة.
                     </span>
                   </button>
 
                   <button
                     type="button"
                     onClick={() => onProviderModeChange('freellm_router')}
-                    className={`flex flex-col items-start gap-1 rounded-xl border p-4 text-right transition-colors ${
+                    className={`flex flex-col items-start gap-1.5 rounded-xl border p-4 text-right transition-colors ${
                       providerMode === 'freellm_router'
                         ? 'border-amber-500 bg-amber-500/10'
                         : 'border-white/10 bg-[#131A26] hover:border-white/25'
                     }`}
                   >
-                    <span className="font-display text-sm font-bold text-white">
-                      وضع التوجيه الاقتصادي (FreeLLM)
-                    </span>
-                    <span className="text-xs text-slate-400">
-                      أولوية النماذج المجانية والأسرع لتقليل استهلاك الحصة
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="font-display text-sm font-bold text-white">
+                        FreeLLM (متوافق مع OpenAI)
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-400" dir="ltr">
+                        {providerStatus?.freellmKeyConfigured ? 'مفتاح موجود' : 'بدون مفتاح'}
+                      </span>
+                    </div>
+                    <span className="text-xs text-slate-400 leading-relaxed">
+                      يربط بأي مزوّد متوافق مع OpenAI عبر رابط Base URL أدناه.
                     </span>
                   </button>
                 </div>
 
-                <div className="mt-4 flex flex-wrap items-center gap-3">
-                  <span className="text-xs text-slate-400">سياسة الاختيار:</span>
-                  <div className="flex items-center gap-1 rounded-lg bg-[#131A26] p-1 border border-white/[0.06]">
-                    <button
-                      type="button"
-                      onClick={() => onRoutingPolicyChange('best_free_auto')}
-                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                        routingPolicy === 'best_free_auto'
-                          ? 'bg-teal-500 text-slate-950'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
+                {/* OpenAI Base URL input for FreeLLM */}
+                {providerMode === 'freellm_router' && (
+                  <div className="mt-4 flex flex-col gap-1.5">
+                    <label
+                      htmlFor="freellm-base-url"
+                      className="text-xs font-semibold text-slate-300"
                     >
-                      الأقوى والأوفر تلقائياً
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRoutingPolicyChange('balanced_auto')}
-                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                        routingPolicy === 'balanced_auto'
-                          ? 'bg-teal-500 text-slate-950'
-                          : 'text-slate-300 hover:text-white'
-                      }`}
-                    >
-                      الأسرع والمتوازن
-                    </button>
+                      رابط OpenAI Base URL
+                    </label>
+                    <input
+                      id="freellm-base-url"
+                      type="url"
+                      dir="ltr"
+                      value={freellmBaseUrl}
+                      onChange={(e) => onFreellmBaseUrlChange(e.target.value)}
+                      placeholder="https://openrouter.ai/api/v1"
+                      className="rounded-lg border border-white/15 bg-[#131A26] px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
+                    />
+                    <span className="text-[11px] text-slate-500">
+                      مثال عام: <span className="font-mono" dir="ltr">https://openrouter.ai/api/v1</span> أو أي عنوان عام متوافق مع OpenAI.
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs text-slate-400">سياسة الاختيار التلقائي:</span>
+                    <div className="flex items-center gap-1 rounded-lg bg-[#131A26] p-1 border border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => onRoutingPolicyChange('best_free_auto')}
+                        className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                          routingPolicy === 'best_free_auto'
+                            ? 'bg-teal-500 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        الأقوى مجاناً أولاً
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRoutingPolicyChange('balanced_auto')}
+                        className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                          routingPolicy === 'balanced_auto'
+                            ? 'bg-teal-500 text-slate-950'
+                            : 'text-slate-300 hover:text-white'
+                        }`}
+                      >
+                        الأسرع ثم الأقوى
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="test-provider-btn"
+                    onClick={() => onTestProvider(providerMode)}
+                    disabled={testingProvider === providerMode}
+                    className="flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-5 font-display text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    {testingProvider === providerMode ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Activity className="h-4 w-4" />
+                    )}
+                    <span>اختبار الاتصال الذكي</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Honest Live Test Result Card */}
+              <div
+                data-testid="provider-test-status"
+                className={`rounded-xl border p-5 transition-colors ${activeStateMeta.cardClass}`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.06]">
+                  <div className="flex items-center gap-2">
+                    <span className={`h-2.5 w-2.5 rounded-full ${activeStateMeta.dotClass}`} />
+                    <span className="text-xs font-bold text-white">
+                      نتيجة الاختبار الفعلي
+                    </span>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${activeStateMeta.badgeClass}`}
+                  >
+                    {activeStateMeta.icon}
+                    <span>{activeTestResult ? activeStateMeta.label : 'لم يُختبَر بعد'}</span>
+                  </span>
+                </div>
+
+                {!activeTestResult ? (
+                  <p className="mt-3 text-xs text-slate-400 leading-relaxed">
+                    لم يتم تشغيل اختبار الاتصال بعد. اضغط «اختبار الاتصال الذكي» للتحقق فعلياً من صلاحية المفتاح واستجابة النماذج المجانية.
+                  </p>
+                ) : (
+                  <div className="mt-3 space-y-2 text-xs">
+                    <p className="text-slate-100 leading-relaxed">
+                      {activeTestResult.messageArabic}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-400">
+                      {activeTestResult.verifiedModel && (
+                        <span>
+                          النموذج المُتحقَّق:{' '}
+                          <span className="font-mono text-slate-200" dir="ltr">
+                            {activeTestResult.verifiedModel}
+                          </span>
+                        </span>
+                      )}
+                      {typeof activeTestResult.availableModelsCount === 'number' && (
+                        <span className="tabular-nums">
+                          النماذج المتاحة: {activeTestResult.availableModelsCount}
+                        </span>
+                      )}
+                      {typeof activeTestResult.latencyMs === 'number' && (
+                        <span className="font-mono tabular-nums" dir="ltr">
+                          {activeTestResult.latencyMs}ms
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="mt-4 pt-3 border-t border-white/[0.06]">
+                  <span className="text-[11px] text-slate-500">
+                    تسلسل التبديل التلقائي (من الأقوى مجاناً إلى الأخف):
+                  </span>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2" dir="ltr">
+                    {fallbackChain.map((model, idx) => (
+                      <span
+                        key={model}
+                        className="rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 font-mono text-[11px] text-slate-300"
+                      >
+                        {idx + 1}. {model}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === 'tools' && (
+            <div className="flex flex-col gap-5">
+              {/* Scan Header */}
+              <div className="flex flex-col gap-4 sm:flex-row sm:flex-nowrap sm:items-center sm:justify-between rounded-xl border border-white/[0.08] bg-[#0B0F17] p-5">
+                <div className="min-w-0 flex-1">
+                  <h3 className="font-display text-base font-bold text-white">
+                    الفحص الشامل لأدوات الجهاز والربط
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-400 leading-relaxed">
+                    لا توجد أي إضاءة افتراضية قبل الفحص. عند الضغط يتم فحص كل أداة فعلياً: أخضر (موجودة ومربوطة)، برتقالي (مشكلة ربط أو اعتماد)، أحمر (غير موجودة).
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="run-full-device-probe-btn"
+                  onClick={onRunFullToolProbe}
+                  disabled={probingTools}
+                  className="flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-5 font-display text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  {probingTools ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Activity className="h-4 w-4" />
+                  )}
+                  <span>فحص شامل للجهاز والربط</span>
+                </button>
+              </div>
+
+              {/* Honest Summary Counts */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 text-xs">
+                <div className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3">
+                  <span className="text-slate-400">متصلة ومربوطة</span>
+                  <div className="mt-1 font-display text-xl font-bold text-emerald-400 tabular-nums">
+                    {connectedCount}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3">
+                  <span className="text-slate-400">مشكلة في الربط</span>
+                  <div className="mt-1 font-display text-xl font-bold text-amber-400 tabular-nums">
+                    {linkErrorCount}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3">
+                  <span className="text-slate-400">غير موجودة</span>
+                  <div className="mt-1 font-display text-xl font-bold text-rose-400 tabular-nums">
+                    {missingCount}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3.5 py-3">
+                  <span className="text-slate-400">لم تُفحص بعد</span>
+                  <div className="mt-1 font-display text-xl font-bold text-slate-400 tabular-nums">
+                    {untestedCount}
                   </div>
                 </div>
               </div>
 
-              {/* Live auto-routing readout */}
-              <div className="rounded-xl border border-white/[0.08] bg-[#0B0F17] p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/[0.06]">
-                  <span className="text-xs font-semibold text-slate-300">
-                    حالة الاتصال بالخادم
-                  </span>
-                  <span
-                    className={`text-xs font-semibold ${
-                      providerStatus?.aiReady ? 'text-emerald-400' : 'text-amber-400'
-                    }`}
-                  >
-                    {providerStatus?.aiReady
-                      ? 'متصل وجاهز للتوليد الذكي'
-                      : 'تحقق من تفعيل المفتاح في Settings > Secrets'}
-                  </span>
-                </div>
+              {toolsProbedAt && (
+                <p className="text-[11px] text-slate-500">
+                  آخر فحص فعلي: <span className="font-mono" dir="ltr">{new Date(toolsProbedAt).toLocaleTimeString('ar-EG')}</span>
+                </p>
+              )}
 
-                <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3 text-xs">
-                  <div className="flex flex-col gap-1">
-                    <span className="text-slate-500">كتابة النص وإخراج المشاهد</span>
-                    <span className="font-mono font-semibold text-slate-100">
-                      {autoInfo.textModel}
-                    </span>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-slate-500">التفريغ الصوتي الدقيق</span>
-                    <span className="font-mono font-semibold text-slate-100">
-                      {autoInfo.transcribeModel}
-                    </span>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <span className="text-slate-500">توليد التعليق الصوتي</span>
-                    <span className="font-mono font-semibold text-slate-100">
-                      {autoInfo.ttsModel}
-                    </span>
-                  </div>
-                </div>
+              {/* Categorized Tool Probes */}
+              <div className="space-y-5">
+                {probeCategories.map((cat) => {
+                  const items = detailedToolProbes.filter((t) => t.category === cat);
+                  if (items.length === 0) return null;
+                  return (
+                    <div key={cat}>
+                      <h4 className="mb-2.5 text-xs font-bold text-slate-400">
+                        {TOOL_CATEGORY_LABELS[cat]}
+                      </h4>
+                      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                        {items.map((tool) => {
+                          const meta = renderStateMeta(tool.state);
+                          return (
+                            <div
+                              key={tool.id}
+                              data-tool-id={tool.id}
+                              data-tool-state={tool.state}
+                              className={`flex flex-col gap-1.5 rounded-lg border p-3.5 text-xs transition-colors ${meta.cardClass}`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className={`h-2 w-2 rounded-full shrink-0 ${meta.dotClass}`} />
+                                  <span className="font-mono font-bold text-white truncate" dir="ltr">
+                                    {tool.name}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap shrink-0 ${meta.badgeClass}`}
+                                >
+                                  {meta.label}
+                                </span>
+                              </div>
+
+                              <p className="text-[11px] text-slate-300 leading-relaxed">
+                                {tool.detailArabic}
+                              </p>
+
+                              {tool.version && tool.state === 'connected' && (
+                                <p className="font-mono text-[10px] text-slate-500 truncate" dir="ltr" title={tool.version}>
+                                  {tool.version}
+                                </p>
+                              )}
+
+                              {tool.state !== 'connected' && tool.state !== 'untested' && tool.installHint && (
+                                <p className="font-mono text-[10px] text-slate-400 truncate" dir="ltr" title={tool.installHint}>
+                                  {tool.installHint}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Download,
+  Film,
   Loader2,
   Pause,
   Play,
@@ -54,19 +55,24 @@ export function CanvasPreview({
   const [exportProgress, setExportProgress] = useState(0);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
 
-  const durationMs = Math.max(1000, audio.durationMs);
+  const hasContent = scenes.length > 0;
+  const durationMs = hasContent ? Math.max(1000, audio.durationMs) : 0;
 
   // Sync ref for RAF loop
   useEffect(() => {
     timeRef.current = currentTimeMs;
   }, [currentTimeMs]);
 
-  // Draw current frame whenever inputs or time update
+  // Draw current frame only when project actually has scenes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    if (!hasContent) {
+      ctx.clearRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT);
+      return;
+    }
 
     renderStudioFrame({
       ctx,
@@ -79,11 +85,12 @@ export function CanvasPreview({
       envelope: audio.envelope,
       reference,
     });
-  }, [currentTimeMs, durationMs, scenes, words, audio.envelope, reference]);
+  }, [hasContent, currentTimeMs, durationMs, scenes, words, audio.envelope, reference]);
 
   // Real-time 30fps+ playback loop synced with HTML5 audio element when available
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || !hasContent || durationMs <= 0) {
+      if (isPlaying && !hasContent) onPlayingChange(false);
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (audioElRef.current) audioElRef.current.pause();
       return;
@@ -127,9 +134,10 @@ export function CanvasPreview({
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
     };
-  }, [isPlaying, durationMs, audio.objectUrl, muted, onTimeChange, onPlayingChange]);
+  }, [isPlaying, hasContent, durationMs, audio.objectUrl, muted, onTimeChange, onPlayingChange]);
 
   const handleSeek = (nextMs: number) => {
+    if (!hasContent || durationMs <= 0) return;
     const clamped = Math.max(0, Math.min(durationMs, nextMs));
     timeRef.current = clamped;
     onTimeChange(clamped);
@@ -141,7 +149,7 @@ export function CanvasPreview({
   // Real browser MediaRecorder export (.webm with 30fps canvas + optional audio track)
   const handleExportVideo = async () => {
     const canvas = canvasRef.current;
-    if (!canvas || exporting) return;
+    if (!canvas || exporting || !hasContent || durationMs <= 0) return;
 
     if (typeof MediaRecorder === 'undefined') {
       setExportNotice('متصفحك لا يدعم تصدير الفيديو المباشر. استخدم سكربت FFmpeg المحلي.');
@@ -243,6 +251,23 @@ export function CanvasPreview({
           />
         </div>
 
+        {!hasContent && (
+          <div
+            data-testid="preview-empty-state"
+            className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-[#0B0F17] p-6 text-center"
+          >
+            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-white/10 bg-[#131A26] text-slate-400">
+              <Film className="h-6 w-6" />
+            </div>
+            <p className="font-display text-base font-bold text-slate-200">
+              لا توجد مشاهد في هذا المشروع بعد
+            </p>
+            <p className="max-w-sm text-xs text-slate-400 leading-relaxed">
+              ابدأ من مرحلة «اختيار الموضوع» لإضافة الفكرة وتوليد النص، ثم ارفع الصوت أو اكتب التفريغ في المرحلة الثانية لبناء المشاهد تلقائياً.
+            </p>
+          </div>
+        )}
+
         {exporting && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-slate-950/85 backdrop-blur-sm">
             <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
@@ -265,8 +290,9 @@ export function CanvasPreview({
           <button
             type="button"
             onClick={() => handleSeek(0)}
+            disabled={!hasContent}
             aria-label="العودة للبداية"
-            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40 disabled:pointer-events-none"
           >
             <RotateCcw className="h-4 w-4" />
           </button>
@@ -274,17 +300,19 @@ export function CanvasPreview({
           <button
             type="button"
             onClick={() => handleSeek(currentTimeMs - 1000)}
+            disabled={!hasContent}
             aria-label="رجوع ثانية"
-            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40 disabled:pointer-events-none"
           >
             <SkipForward className="h-4 w-4" />
           </button>
 
           <button
             type="button"
-            onClick={() => onPlayingChange(!isPlaying)}
+            onClick={() => hasContent && onPlayingChange(!isPlaying)}
+            disabled={!hasContent}
             aria-label={isPlaying ? 'إيقاف مؤقت' : 'تشغيل المعاينة'}
-            className="flex h-10 items-center gap-2 rounded-md bg-amber-500 px-5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400 whitespace-nowrap shrink-0"
+            className="flex h-10 items-center gap-2 rounded-md bg-amber-500 px-5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
           >
             {isPlaying ? <Pause className="h-4 w-4 fill-current" /> : <Play className="h-4 w-4 fill-current" />}
             <span>{isPlaying ? 'إيقاف' : 'تشغيل'}</span>
@@ -293,8 +321,9 @@ export function CanvasPreview({
           <button
             type="button"
             onClick={() => handleSeek(currentTimeMs + 1000)}
+            disabled={!hasContent}
             aria-label="تقديم ثانية"
-            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40 disabled:pointer-events-none"
           >
             <SkipBack className="h-4 w-4" />
           </button>
@@ -302,8 +331,9 @@ export function CanvasPreview({
           <button
             type="button"
             onClick={() => setMuted((m) => !m)}
+            disabled={!hasContent}
             aria-label={muted ? 'تشغيل الصوت' : 'كتم الصوت'}
-            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white"
+            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-300 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40 disabled:pointer-events-none"
           >
             {muted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
           </button>
@@ -323,8 +353,8 @@ export function CanvasPreview({
         <button
           type="button"
           onClick={handleExportVideo}
-          disabled={exporting}
-          className="flex h-9 items-center gap-2 rounded-md border border-white/15 bg-white/5 px-4 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/10 disabled:opacity-50 whitespace-nowrap shrink-0"
+          disabled={exporting || !hasContent}
+          className="flex h-9 items-center gap-2 rounded-md border border-white/15 bg-white/5 px-4 text-xs font-semibold text-slate-100 transition-colors hover:bg-white/10 disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap shrink-0"
         >
           <Download className="h-3.5 w-3.5" />
           <span>تصدير الفيديو (WebM)</span>

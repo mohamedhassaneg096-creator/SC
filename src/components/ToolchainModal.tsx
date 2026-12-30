@@ -1,19 +1,21 @@
-import { useState } from 'react';
 import {
-  AlertCircle,
+  AlertTriangle,
   CheckCircle2,
-  Cpu,
+  CircleDashed,
   Download,
   Loader2,
   MonitorDown,
   Play,
   Terminal,
   X,
+  XCircle,
 } from 'lucide-react';
+import { useState } from 'react';
 import type {
+  DetailedToolProbe,
   ProjectState,
-  ProviderStatus,
   ToolchainItem,
+  ToolCheckState,
 } from '../types/studio';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import { generateDesktopInstallerScript } from '../utils/studioLogic';
@@ -22,10 +24,12 @@ interface ToolchainModalProps {
   open: boolean;
   onClose: () => void;
   tools: ToolchainItem[];
-  providerStatus: ProviderStatus | null;
+  detailedToolProbes: DetailedToolProbe[];
+  probingTools: boolean;
+  toolsProbedAt: string | null;
   project: ProjectState;
   onToggleTool: (id: string) => void;
-  onRefreshHealth: () => Promise<ProviderStatus | null>;
+  onRunFullToolProbe: () => Promise<void>;
 }
 
 const CATEGORY_LABELS: Record<ToolchainItem['category'], string> = {
@@ -36,30 +40,64 @@ const CATEGORY_LABELS: Record<ToolchainItem['category'], string> = {
   export: 'التصدير والأدوات المحلية',
 };
 
+function getStateDisplay(state: ToolCheckState) {
+  switch (state) {
+    case 'connected':
+      return {
+        label: 'موجودة ومربوطة',
+        className: 'text-emerald-400',
+        dotClass: 'bg-emerald-500',
+        icon: <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />,
+      };
+    case 'link_error':
+      return {
+        label: 'مشكلة ربط',
+        className: 'text-amber-400',
+        dotClass: 'bg-amber-500',
+        icon: <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />,
+      };
+    case 'missing':
+      return {
+        label: 'غير موجودة',
+        className: 'text-rose-400',
+        dotClass: 'bg-rose-500',
+        icon: <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />,
+      };
+    default:
+      return {
+        label: 'لم تُفحص بعد',
+        className: 'text-slate-500',
+        dotClass: 'bg-slate-600',
+        icon: <CircleDashed className="h-3.5 w-3.5 text-slate-500 shrink-0" />,
+      };
+  }
+}
+
 export function ToolchainModal({
   open,
   onClose,
   tools,
-  providerStatus,
+  detailedToolProbes,
+  probingTools,
+  toolsProbedAt,
   project,
   onToggleTool,
-  onRefreshHealth,
+  onRunFullToolProbe,
 }: ToolchainModalProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const [runningInstall, setRunningInstall] = useState(false);
-  const [installSteps, setInstallSteps] = useState<string[]>([]);
-  const [installDone, setInstallDone] = useState(false);
   const [showIosGuide, setShowIosGuide] = useState(false);
   const [pwaNotice, setPwaNotice] = useState<string | null>(null);
 
   if (!open) return null;
 
+  const probeById = new Map(detailedToolProbes.map((p) => [p.id, p]));
   const enabledNames = tools
     .filter((t) => t.includedInPipeline)
     .map((t) => t.name);
 
-  const probes = providerStatus?.systemProbes || [];
-  const availableProbesCount = probes.filter((p) => p.available).length;
+  const connectedCount = detailedToolProbes.filter((p) => p.state === 'connected').length;
+  const linkErrorCount = detailedToolProbes.filter((p) => p.state === 'link_error').length;
+  const missingCount = detailedToolProbes.filter((p) => p.state === 'missing').length;
 
   const handlePwaInstall = async () => {
     setPwaNotice(null);
@@ -67,44 +105,6 @@ export function ToolchainModal({
     if (accepted) {
       setPwaNotice('تم تثبيت «لو ستوديو» كتطبيق مستقل بأيقونة على جهازك.');
     }
-  };
-
-  const handleRunInstallerCheck = async () => {
-    setRunningInstall(true);
-    setInstallDone(false);
-    setInstallSteps(['جاري فحص محرك العرض Canvas 2D (30fps) والربط مع React...']);
-
-    await new Promise((r) => setTimeout(r, 250));
-    setInstallSteps((prev) => [
-      ...prev,
-      'تم تفعيل Web Audio API لتحليل الطاقة الصوتية ومحاذاة الكلمات بالملي ثانية.',
-    ]);
-
-    await new Promise((r) => setTimeout(r, 250));
-    const recorderOk = typeof MediaRecorder !== 'undefined';
-    setInstallSteps((prev) => [
-      ...prev,
-      recorderOk
-        ? 'تم التحقق من محرك تصدير الفيديو المباشر (MediaRecorder WebM).'
-        : 'ملاحظة: متصفحك يحتاج FFmpeg المحلي لتصدير MP4.',
-    ]);
-
-    const freshStatus = await onRefreshHealth();
-    const effectiveStatus = freshStatus ?? providerStatus;
-    const freshProbes = effectiveStatus?.systemProbes || [];
-    const foundCount = freshProbes.filter((p) => p.available).length;
-
-    setInstallSteps((prev) => [
-      ...prev,
-      freshProbes.length > 0
-        ? `تم فحص الجهاز: ${foundCount} من أصل ${freshProbes.length} أدوات متصلة وجاهزة.`
-        : effectiveStatus?.ffmpegAvailable
-          ? `تم رصد FFmpeg على الخادم: ${effectiveStatus.ffmpegVersion || 'جاهز'}`
-          : 'جاهز لتنزيل سكربت التثبيت المحلي مع FFmpeg وأيقونة سطح المكتب.',
-    ]);
-
-    setRunningInstall(false);
-    setInstallDone(true);
   };
 
   const downloadTextFile = (filename: string, content: string, mime = 'text/plain') => {
@@ -139,10 +139,10 @@ export function ToolchainModal({
         <div className="flex items-center justify-between border-b border-white/[0.08] px-6 py-4">
           <div>
             <h2 className="font-display text-lg font-bold text-white">
-              تنظيم الأدوات والتثبيت بضغطة زر
+              الأدوات والتثبيت المحلي
             </h2>
             <p className="text-xs text-slate-400">
-              ثبّت «لو ستوديو» كتطبيق بأيقونة على جهازك، وافحص الأدوات المربوطة، ونزّل مشغّل سطح المكتب.
+              افحص حالة الأدوات الفعلية على الجهاز بدون مؤشرات وهمية، وثبّت التطبيق بأيقونة مستقلة.
             </p>
           </div>
           <button
@@ -218,97 +218,37 @@ export function ToolchainModal({
             )}
           </div>
 
-          {/* One-Click Install / Run Banner + Device Tool Probes */}
-          <div className="flex flex-col gap-4 rounded-xl border border-amber-500/30 bg-[#0B0F17] p-5">
+          {/* Honest Real Device Probe Banner */}
+          <div className="flex flex-col gap-4 rounded-xl border border-white/10 bg-[#0B0F17] p-5">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-start gap-3">
                 <Terminal className="mt-0.5 h-5 w-5 text-amber-400 shrink-0" />
                 <div>
                   <h3 className="font-display text-sm font-bold text-white">
-                    زر التشغيل والتثبيت التلقائي ({enabledNames.length} أداة مفعّلة)
+                    تشغيل وفحص الأدوات الفعلية ({enabledNames.length} ضمن المسار)
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    يفحص الأدوات المربوطة على الجهاز ويجهّز ملف التشغيل المحلي مع أيقونة سطح المكتب.
+                    {toolsProbedAt
+                      ? `نتيجة الفحص الأخير: ${connectedCount} متصلة · ${linkErrorCount} مشكلة ربط · ${missingCount} غير موجودة`
+                      : 'لم يُنفَّذ أي فحص بعد — اضغط الزر للتحقق الحقيقي من الجهاز.'}
                   </p>
                 </div>
               </div>
 
               <button
                 type="button"
-                onClick={handleRunInstallerCheck}
-                disabled={runningInstall}
+                onClick={onRunFullToolProbe}
+                disabled={probingTools}
                 className="flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
-                {runningInstall ? (
+                {probingTools ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Play className="h-4 w-4 fill-current" />
                 )}
-                <span>تشغيل وتثبيت الأدوات</span>
+                <span>تشغيل وفحص الأدوات</span>
               </button>
             </div>
-
-            {installSteps.length > 0 && (
-              <div className="rounded-lg bg-[#131A26] border border-white/[0.06] p-3.5 space-y-1.5 text-xs">
-                {installSteps.map((step, i) => (
-                  <div key={i} className="flex items-center gap-2 text-slate-200">
-                    <CheckCircle2
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        installDone || i < installSteps.length - 1
-                          ? 'text-emerald-400'
-                          : 'text-amber-400'
-                      }`}
-                    />
-                    <span>{step}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Live Device Tools Probe Grid */}
-            {probes.length > 0 && (
-              <div className="rounded-lg border border-white/[0.06] bg-[#131A26] p-4">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-bold text-white">
-                    <Cpu className="h-3.5 w-3.5 text-teal-400" />
-                    <span>فحص الأدوات المربوطة على الجهاز</span>
-                  </div>
-                  <span className="text-[11px] text-slate-400 tabular-nums">
-                    {availableProbesCount} / {probes.length} متصلة
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {probes.map((probe) => (
-                    <div
-                      key={probe.id}
-                      className={`flex items-start justify-between gap-2 rounded-lg border px-3 py-2.5 text-xs ${
-                        probe.available
-                          ? 'border-emerald-500/25 bg-emerald-500/5'
-                          : 'border-amber-500/25 bg-amber-500/5'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-100 truncate">
-                          {probe.label}
-                        </div>
-                        <div
-                          className="mt-0.5 font-mono text-[10px] text-slate-400 truncate"
-                          dir="ltr"
-                          title={probe.version || probe.command}
-                        >
-                          {probe.available ? probe.version || 'متوفر' : `غير مثبّت (${probe.command})`}
-                        </div>
-                      </div>
-                      {probe.available ? (
-                        <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertCircle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
 
             {/* Downloadable desktop launchers */}
             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -371,7 +311,7 @@ export function ToolchainModal({
             </div>
           </div>
 
-          {/* Categorized Toolchain Orchestration List */}
+          {/* Categorized Toolchain List with REAL probe states (never fake active badges!) */}
           <div className="space-y-5">
             {categories.map((cat) => {
               const items = tools.filter((t) => t.category === cat);
@@ -381,47 +321,59 @@ export function ToolchainModal({
                     {CATEGORY_LABELS[cat]}
                   </h3>
                   <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                    {items.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => onToggleTool(item.id)}
-                        className={`flex items-start justify-between gap-3 rounded-lg border p-3.5 text-right transition-colors ${
-                          item.includedInPipeline
-                            ? 'border-teal-500/40 bg-teal-500/5'
-                            : 'border-white/[0.06] bg-[#0B0F17] opacity-75 hover:opacity-100'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 text-xs font-bold text-white">
-                            <span className="font-mono">{item.name}</span>
-                            <span className="text-slate-600">·</span>
-                            <span
-                              className={`text-[10px] font-medium ${
-                                item.activeInWeb ? 'text-emerald-400' : 'text-amber-300'
-                              }`}
-                            >
-                              {item.activeInWeb ? 'مفعّلة الآن' : 'محلياً على الجهاز'}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-xs text-slate-400 leading-relaxed">
-                            {item.roleArabic}
-                          </p>
-                        </div>
+                    {items.map((item) => {
+                      const probe = probeById.get(item.id);
+                      const isSkillTemplate = item.category === 'skills';
+                      const display = isSkillTemplate
+                        ? {
+                            label: 'قالب توجيه داخلي',
+                            className: 'text-slate-400',
+                            dotClass: 'bg-slate-600',
+                            icon: null,
+                          }
+                        : getStateDisplay(probe?.state ?? 'untested');
 
-                        <div
-                          className={`mt-0.5 h-5 w-5 rounded border flex items-center justify-center shrink-0 ${
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onToggleTool(item.id)}
+                          className={`flex items-start justify-between gap-3 rounded-lg border p-3.5 text-right transition-colors ${
                             item.includedInPipeline
-                              ? 'border-teal-400 bg-teal-500 text-slate-950'
-                              : 'border-white/20 bg-transparent'
+                              ? 'border-white/20 bg-[#131A26]'
+                              : 'border-white/[0.06] bg-[#0B0F17] opacity-75 hover:opacity-100'
                           }`}
                         >
-                          {item.includedInPipeline && (
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                          )}
-                        </div>
-                      </button>
-                    ))}
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white">
+                              <span className={`h-2 w-2 rounded-full shrink-0 ${display.dotClass}`} />
+                              <span className="font-mono" dir="ltr">{item.name}</span>
+                              <span className="text-slate-600">·</span>
+                              <span className={`text-[10px] font-semibold ${display.className}`}>
+                                {display.label}
+                              </span>
+                            </div>
+                            <p className="mt-1 text-xs text-slate-400 leading-relaxed">
+                              {probe && probe.state !== 'untested'
+                                ? probe.detailArabic
+                                : item.roleArabic}
+                            </p>
+                          </div>
+
+                          <div
+                            className={`mt-0.5 h-5 w-5 rounded border flex items-center justify-center shrink-0 ${
+                              item.includedInPipeline
+                                ? 'border-amber-400 bg-amber-500 text-slate-950'
+                                : 'border-white/20 bg-transparent'
+                            }`}
+                          >
+                            {item.includedInPipeline && (
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               );

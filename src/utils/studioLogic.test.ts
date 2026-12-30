@@ -4,15 +4,18 @@ import {
   alignWordsToAudio,
   buildDeterministicStoryboard,
   buildSyntheticEnvelope,
+  classifyToolProbeState,
   computeSmartDelta,
   findActiveWordIndex,
   formatTimecodeMs,
   generateDesktopInstallerScript,
   generateSmartUpdateScript,
+  getAutoFallbackModels,
   parseGitHubRepoInput,
   parseTimecodeToMs,
   parseTranscriptInput,
   selectAutoModel,
+  validateSafeOpenAIBaseUrl,
 } from './studioLogic';
 
 test('selectAutoModel returns optimal free/auto models without manual model picking', () => {
@@ -155,3 +158,50 @@ test('computeSmartDelta classifies added, modified, deleted, and unchanged files
   assert.ok(script.includes('rm -f'));
   assert.ok(script.includes('skipping full npm install'));
 });
+
+test('getAutoFallbackModels orders strongest free model first with fallbacks', () => {
+  const gChain = getAutoFallbackModels('google_ai_studio', 'best_free_auto');
+  assert.ok(gChain.length >= 2);
+  assert.equal(gChain[0], 'gemini-helium');
+
+  const fChain = getAutoFallbackModels('freellm_router', 'best_free_auto');
+  assert.ok(fChain.length >= 2);
+  assert.ok(fChain.every((m) => m.includes(':free')));
+});
+
+test('validateSafeOpenAIBaseUrl allows public HTTPS endpoints and blocks private/loopback hosts', () => {
+  assert.deepEqual(validateSafeOpenAIBaseUrl('https://openrouter.ai/api/v1/'), {
+    ok: true,
+    url: 'https://openrouter.ai/api/v1',
+  });
+  assert.equal(validateSafeOpenAIBaseUrl('http://localhost:11434/v1').ok, false);
+  assert.equal(validateSafeOpenAIBaseUrl('http://127.0.0.1:8080/v1').ok, false);
+  assert.equal(validateSafeOpenAIBaseUrl('http://169.254.169.254/latest/meta-data').ok, false);
+  assert.equal(validateSafeOpenAIBaseUrl('http://192.168.1.1/v1').ok, false);
+  assert.equal(validateSafeOpenAIBaseUrl('ftp://example.com/v1').ok, false);
+  assert.equal(validateSafeOpenAIBaseUrl('').ok, false);
+});
+
+test('classifyToolProbeState strictly distinguishes untested, connected, link_error, and missing', () => {
+  assert.equal(
+    classifyToolProbeState({ tested: false, installed: true, linked: true }),
+    'untested'
+  );
+  assert.equal(
+    classifyToolProbeState({ tested: true, installed: false, linked: false }),
+    'missing'
+  );
+  assert.equal(
+    classifyToolProbeState({ tested: true, installed: true, linked: false }),
+    'link_error'
+  );
+  assert.equal(
+    classifyToolProbeState({ tested: true, installed: true, linked: true, hasError: true }),
+    'link_error'
+  );
+  assert.equal(
+    classifyToolProbeState({ tested: true, installed: true, linked: true }),
+    'connected'
+  );
+});
+

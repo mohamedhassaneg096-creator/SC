@@ -22,6 +22,7 @@ interface TopicStageProps {
   activeReference: ReferenceProfile;
   providerMode: 'google_ai_studio' | 'freellm_router';
   routingPolicy: 'best_free_auto' | 'balanced_auto';
+  freellmBaseUrl?: string;
   onTopicChange: (t: string) => void;
   onDurationChange: (sec: number) => void;
   onSuggestionsChange: (list: TopicSuggestion[]) => void;
@@ -39,6 +40,7 @@ export function TopicStage({
   activeReference,
   providerMode,
   routingPolicy,
+  freellmBaseUrl = '',
   onTopicChange,
   onDurationChange,
   onSuggestionsChange,
@@ -63,6 +65,7 @@ export function TopicStage({
           targetDurationSec,
           providerMode,
           routingPolicy,
+          baseUrl: freellmBaseUrl,
         }),
       });
       const data = await res.json();
@@ -97,6 +100,7 @@ export function TopicStage({
           narratorName: activeReference.narratorName,
           providerMode,
           routingPolicy,
+          baseUrl: freellmBaseUrl,
         }),
       });
       const data = await res.json();
@@ -137,7 +141,7 @@ export function TopicStage({
             01. اختيار الموضوع وتوليد النص
           </h2>
           <p className="mt-1 text-sm text-slate-400">
-            يكتب المحرك النص تلقائياً بنفس إيقاع وأسلوب مرجع «{activeReference.name}».
+            يكتب المحرك النص تلقائياً بنفس إيقاع وأسلوب «{activeReference.name}».
           </p>
         </div>
         {lastModelUsed && (

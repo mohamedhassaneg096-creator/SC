@@ -7,10 +7,13 @@ import { execFileSync } from 'child_process';
 import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'url';
 import {
+  classifyToolProbeState,
   computeSmartDelta,
+  getAutoFallbackModels,
   parseGitHubRepoInput,
   selectAutoModel,
   shouldIgnoreDeltaPath,
+  validateSafeOpenAIBaseUrl,
 } from './src/utils/studioLogic';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -103,7 +106,237 @@ function collectLocalFileHashes(rootDir: string): Record<string, string> {
   return map;
 }
 
-// Health, device tool probes & automatic model routing status
+function readWorkspacePackageDeps(): Set<string> {
+  try {
+    const pkgPath = path.resolve(__dirname, 'package.json');
+    const raw = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    return new Set([
+      ...Object.keys(raw.dependencies || {}),
+      ...Object.keys(raw.devDependencies || {}),
+    ]);
+  } catch {
+    return new Set();
+  }
+}
+
+function checkNodeModuleInstalled(pkgName: string): { exists: boolean; version?: string; loadError?: string } {
+  const pkgJsonPath = path.resolve(__dirname, 'node_modules', pkgName, 'package.json');
+  if (!fs.existsSync(pkgJsonPath)) {
+    return { exists: false };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    return { exists: true, version: parsed.version ? `v${parsed.version}` : 'مثبّت' };
+  } catch (err) {
+    return {
+      exists: true,
+      loadError: err instanceof Error ? err.message : 'تعذر قراءة بيانات الحزمة',
+    };
+  }
+}
+
+function probePythonModule(moduleName: string): { available: boolean; error?: boolean; detail?: string } {
+  try {
+    const out = execFileSync(
+      'python3',
+      ['-c', `import ${moduleName}; print(getattr(${moduleName}, '__version__', 'installed'))`],
+      { encoding: 'utf8', timeout: 3500, stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    return { available: true, detail: out.trim().split('\n')[0] || 'جاهز' };
+  } catch (err) {
+    const stderr = (err as { stderr?: string }).stderr || '';
+    if (/ModuleNotFoundError|No module named/.test(stderr)) {
+      return { available: false };
+    }
+    return { available: true, error: true, detail: 'مثبّتة لكن تعذر الاستيراد' };
+  }
+}
+
+function runDetailedDeviceToolProbes() {
+  const declaredDeps = readWorkspacePackageDeps();
+
+  const makeBinaryProbe = (
+    id: string,
+    name: string,
+    category: 'system' | 'engine' | 'motion' | 'audio' | 'export',
+    cmd: string,
+    args: string[],
+    installHint: string,
+    dependsOn?: boolean
+  ) => {
+    const res = probeBinary(cmd, args);
+    const linked = res.ok && dependsOn !== false;
+    const state = classifyToolProbeState({
+      tested: true,
+      installed: res.ok,
+      linked,
+      hasError: res.ok && dependsOn === false,
+    });
+    return {
+      id,
+      name,
+      category,
+      state,
+      installed: res.ok,
+      linked,
+      version: res.version,
+      installHint,
+      detailArabic: !res.ok
+        ? `غير مثبّتة على الجهاز (${cmd})`
+        : dependsOn === false
+          ? 'الأداة موجودة لكن ينقصها FFmpeg لإتمام الربط'
+          : 'موجودة على الجهاز ومربوطة وجاهزة',
+    };
+  };
+
+  const makePackageProbe = (
+    id: string,
+    name: string,
+    category: 'engine' | 'motion',
+    pkgNames: string[],
+    binaryFallback: string | null,
+    installHint: string
+  ) => {
+    const matchedPkg = pkgNames.find((p) => checkNodeModuleInstalled(p).exists);
+    const declaredPkg = pkgNames.find((p) => declaredDeps.has(p));
+    const binCheck = binaryFallback ? probeBinary(binaryFallback, ['--version']) : { ok: false };
+
+    if (matchedPkg) {
+      const info = checkNodeModuleInstalled(matchedPkg);
+      const linked = !info.loadError;
+      return {
+        id,
+        name,
+        category,
+        state: classifyToolProbeState({
+          tested: true,
+          installed: true,
+          linked,
+          hasError: Boolean(info.loadError),
+        }),
+        installed: true,
+        linked,
+        version: info.version,
+        installHint,
+        detailArabic: linked
+          ? `مثبّتة في المشروع ومربوطة (${matchedPkg})`
+          : `مثبّتة لكن بها خطأ تحميل: ${info.loadError}`,
+      };
+    }
+
+    if (binCheck.ok) {
+      return {
+        id,
+        name,
+        category,
+        state: 'connected' as const,
+        installed: true,
+        linked: true,
+        version: binCheck.version,
+        installHint,
+        detailArabic: `مثبّتة كأداة نظام ومربوطة (${binaryFallback})`,
+      };
+    }
+
+    if (declaredPkg) {
+      return {
+        id,
+        name,
+        category,
+        state: 'link_error' as const,
+        installed: true,
+        linked: false,
+        installHint,
+        detailArabic: `مذكورة في package.json لكن غير مثبّتة داخل node_modules (${declaredPkg})`,
+      };
+    }
+
+    return {
+      id,
+      name,
+      category,
+      state: 'missing' as const,
+      installed: false,
+      linked: false,
+      installHint,
+      detailArabic: 'غير مثبّتة في الجهاز أو المشروع حالياً',
+    };
+  };
+
+  const makePythonOrBinProbe = (
+    id: string,
+    name: string,
+    category: 'motion' | 'audio' | 'export',
+    binCmd: string,
+    pyMod: string,
+    installHint: string,
+    requiresFfmpeg = false
+  ) => {
+    const bin = probeBinary(binCmd, ['--version']);
+    const py = bin.ok ? { available: false } : probePythonModule(pyMod);
+    const installed = bin.ok || py.available;
+    const hasLinkIssue = (py.available && Boolean(py.error)) || (installed && requiresFfmpeg && !ffmpeg.ok);
+    const linked = installed && !hasLinkIssue;
+    return {
+      id,
+      name,
+      category,
+      state: classifyToolProbeState({
+        tested: true,
+        installed,
+        linked,
+        hasError: hasLinkIssue,
+      }),
+      installed,
+      linked,
+      version: bin.version || py.detail,
+      installHint,
+      detailArabic: !installed
+        ? 'غير موجودة على الجهاز (أداة خارجية غير مثبّتة)'
+        : hasLinkIssue
+          ? py.error
+            ? 'مثبّتة لكن تعذر استيرادها من Python'
+            : 'مثبّتة لكن تحتاج FFmpeg لإتمام الربط'
+          : 'موجودة على الجهاز ومربوطة وجاهزة',
+    };
+  };
+
+  const node = probeBinary('node', ['-v']);
+  const npm = probeBinary('npm', ['-v']);
+  const git = probeBinary('git', ['--version']);
+  const ffmpeg = probeBinary('ffmpeg', ['-version']);
+  const ffprobe = probeBinary('ffprobe', ['-version']);
+  const python3 = probeBinary('python3', ['--version']);
+
+  return [
+    // System core binaries
+    makeBinaryProbe('node', 'Node.js', 'system', 'node', ['-v'], 'https://nodejs.org'),
+    makeBinaryProbe('npm', 'npm', 'system', 'npm', ['-v'], 'يثبّت مع Node.js'),
+    makeBinaryProbe('git', 'Git', 'system', 'git', ['--version'], 'https://git-scm.com'),
+    makeBinaryProbe('ffmpeg', 'FFmpeg', 'export', 'ffmpeg', ['-version'], 'winget install Gyan.FFmpeg'),
+    makeBinaryProbe('ffprobe', 'FFprobe', 'export', 'ffprobe', ['-version'], 'يثبّت مع FFmpeg'),
+    makeBinaryProbe('python3', 'Python 3', 'system', 'python3', ['--version'], 'https://python.org'),
+
+    // Engine & motion packages (real workspace/system checks — NEVER fake green!)
+    makePackageProbe('remotion', 'Remotion', 'engine', ['remotion', '@remotion/cli'], 'remotion', 'npm i remotion @remotion/cli'),
+    makePackageProbe('hyperframes', 'HyperFrames', 'engine', ['hyperframes', '@hyperframes/core'], 'hyperframes', 'npm i hyperframes'),
+    makePackageProbe('motion-canvas', 'Motion Canvas', 'engine', ['@motion-canvas/core', '@motion-canvas/2d'], null, 'npm i @motion-canvas/core @motion-canvas/2d'),
+    makePackageProbe('openmontage', 'OpenMontage', 'engine', ['openmontage'], 'openmontage', 'npm i openmontage'),
+    makePackageProbe('gsap', 'GSAP', 'motion', ['gsap'], null, 'npm i gsap'),
+    makePackageProbe('motion', 'Motion / Anime.js', 'motion', ['motion', 'framer-motion', 'animejs'], null, 'npm i motion animejs'),
+    makePackageProbe('roughjs', 'Rough.js', 'motion', ['roughjs'], null, 'npm i roughjs'),
+    makePackageProbe('threejs', 'Three.js / Lottie', 'motion', ['three', 'lottie-web'], null, 'npm i three lottie-web'),
+
+    // Python/media CLI tools
+    makePythonOrBinProbe('manim', 'Manim', 'motion', 'manim', 'manim', 'pip install manim', true),
+    makePythonOrBinProbe('whisperx', 'WhisperX', 'audio', 'whisperx', 'whisperx', 'pip install whisperx', true),
+    makePythonOrBinProbe('vibevoice-asr', 'VibeVoice / ASR', 'audio', 'vibevoice', 'vibevoice', 'pip install vibevoice', false),
+    makePythonOrBinProbe('auto-editor', 'Auto-Editor', 'audio', 'auto-editor', 'auto_editor', 'pip install auto-editor', true),
+    makePythonOrBinProbe('yt-dlp', 'yt-dlp', 'export', 'yt-dlp', 'yt_dlp', 'pip install yt-dlp', false),
+  ];
+}
+
+// Health & honest server config flags (never claims an untested key is verified!)
 app.get('/api/health', (_req, res) => {
   const node = probeBinary('node', ['-v']);
   const npm = probeBinary('npm', ['-v']);
@@ -125,6 +358,9 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     aiReady: Boolean(process.env.GEMINI_API_KEY),
+    geminiKeyConfigured: Boolean(process.env.GEMINI_API_KEY),
+    freellmKeyConfigured: Boolean(process.env.FREELLM_API_KEY),
+    defaultFreellmBaseUrl: process.env.FREELLM_BASE_URL || '',
     providerMode: 'google_ai_studio',
     autoSelectedTextModel: auto.textModel,
     autoSelectedAudioModel: auto.transcribeModel,
@@ -134,6 +370,285 @@ app.get('/api/health', (_req, res) => {
     ffprobeAvailable: ffprobe.ok,
     ffmpegVersion: ffmpeg.version,
     systemProbes,
+  });
+});
+
+// Real comprehensive device & workspace tool probe (never fakes green status)
+app.post('/api/tools/probe', (_req, res) => {
+  try {
+    const probes = runDetailedDeviceToolProbes();
+    const summary = {
+      total: probes.length,
+      connected: probes.filter((p) => p.state === 'connected').length,
+      linkError: probes.filter((p) => p.state === 'link_error').length,
+      missing: probes.filter((p) => p.state === 'missing').length,
+    };
+    res.json({ checkedAt: new Date().toISOString(), probes, summary });
+  } catch (err) {
+    res.status(500).json({
+      error: `تعذر إتمام فحص الجهاز: ${err instanceof Error ? err.message : 'خطأ غير متوقع'}`,
+    });
+  }
+});
+
+// Helper: real Gemini text generation with strongest-free → weaker automatic fallback
+async function runGeminiWithFallback(params: {
+  routingPolicy: 'best_free_auto' | 'balanced_auto';
+  systemInstruction: string;
+  input: string;
+  schema?: Record<string, unknown>;
+}) {
+  const chain = getAutoFallbackModels('google_ai_studio', params.routingPolicy);
+  const errors: string[] = [];
+
+  for (const model of chain) {
+    try {
+      const interaction = await ai.interactions.create({
+        model,
+        system_instruction: params.systemInstruction,
+        input: params.input,
+        ...(params.schema
+          ? {
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: params.schema,
+              },
+            }
+          : {}),
+        store: false,
+      });
+      const text = interaction.output_text?.trim() || '';
+      if (!text) {
+        errors.push(`${model}: استجابة فارغة`);
+        continue;
+      }
+      return { text, modelUsed: model, triedModels: chain };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${model}: ${msg.slice(0, 90)}`);
+      // If key itself is invalid, stop immediately instead of retrying
+      if (/API_KEY_INVALID|PERMISSION_DENIED|401/.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  throw new Error(`فشلت جميع النماذج التلقائية: ${errors.join(' | ')}`);
+}
+
+// Helper: real OpenAI-compatible router request (FreeLLM) with SSRF validation & safe secret isolation
+async function runOpenAICompatibleWithFallback(params: {
+  baseUrlRaw: string;
+  routingPolicy: 'best_free_auto' | 'balanced_auto';
+  systemInstruction: string;
+  input: string;
+}) {
+  const freellmKey = process.env.FREELLM_API_KEY || '';
+  if (!freellmKey) {
+    throw new Error('مفتاح FREELLM_API_KEY غير مضاف في إعدادات المشروع (Secrets).');
+  }
+  const validated = validateSafeOpenAIBaseUrl(
+    params.baseUrlRaw || process.env.FREELLM_BASE_URL || ''
+  );
+  if (!validated.ok) {
+    throw new Error(validated.error);
+  }
+
+  const chain = getAutoFallbackModels('freellm_router', params.routingPolicy);
+  const errors: string[] = [];
+
+  for (const model of chain) {
+    try {
+      const resp = await fetch(`${validated.url}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${freellmKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: params.systemInstruction },
+            { role: 'user', content: params.input },
+          ],
+          temperature: 0.7,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!resp.ok) {
+        errors.push(`${model}: HTTP ${resp.status}`);
+        if (resp.status === 401 || resp.status === 403) {
+          throw new Error(`تم رفض مفتاح FreeLLM من المزوّد (HTTP ${resp.status}).`);
+        }
+        continue;
+      }
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = (data.choices?.[0]?.message?.content || '').trim();
+      if (!text) {
+        errors.push(`${model}: استجابة فارغة`);
+        continue;
+      }
+      // Strip optional markdown code fence if model wrapped JSON
+      const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      return { text: cleaned, modelUsed: model, triedModels: chain };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${model}: ${msg.slice(0, 90)}`);
+      if (/401|403|تم رفض مفتاح/.test(msg)) throw err;
+    }
+  }
+  throw new Error(`فشلت نماذج FreeLLM التلقائية: ${errors.join(' | ')}`);
+}
+
+// Live API connection test — genuinely tests key + strongest free model fallback
+app.post('/api/providers/test', async (req, res) => {
+  const {
+    providerMode = 'google_ai_studio',
+    routingPolicy = 'best_free_auto',
+    baseUrl = '',
+  } = req.body ?? {};
+  const testedAt = new Date().toISOString();
+  const started = Date.now();
+
+  if (providerMode === 'freellm_router') {
+    const freellmKey = process.env.FREELLM_API_KEY || '';
+    const candidateUrl = String(baseUrl || process.env.FREELLM_BASE_URL || '').trim();
+    const validated = validateSafeOpenAIBaseUrl(candidateUrl);
+
+    if (!freellmKey) {
+      return res.json({
+        providerMode: 'freellm_router',
+        state: 'missing',
+        testedAt,
+        baseUrlUsed: candidateUrl,
+        messageArabic: 'مفتاح FREELLM_API_KEY غير مُضاف في إعدادات الخادم (Secrets). أضفه ثم أعد الاختبار.',
+      });
+    }
+    if (!validated.ok) {
+      return res.json({
+        providerMode: 'freellm_router',
+        state: 'link_error',
+        testedAt,
+        baseUrlUsed: candidateUrl,
+        messageArabic: validated.error,
+      });
+    }
+
+    try {
+      const modelsResp = await fetch(`${validated.url}/models`, {
+        headers: {
+          Authorization: `Bearer ${freellmKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const latencyMs = Date.now() - started;
+
+      if (modelsResp.status === 401 || modelsResp.status === 403) {
+        return res.json({
+          providerMode: 'freellm_router',
+          state: 'missing',
+          testedAt,
+          latencyMs,
+          baseUrlUsed: validated.url,
+          messageArabic: `المفتاح مرفوض من الخادم (HTTP ${modelsResp.status}). تحقق من صلاحية FREELLM_API_KEY.`,
+        });
+      }
+      if (!modelsResp.ok) {
+        return res.json({
+          providerMode: 'freellm_router',
+          state: 'link_error',
+          testedAt,
+          latencyMs,
+          baseUrlUsed: validated.url,
+          messageArabic: `تعذر إتمام الربط مع المزوّد (HTTP ${modelsResp.status}).`,
+        });
+      }
+
+      const json = (await modelsResp.json()) as { data?: Array<{ id?: string }> };
+      const count = Array.isArray(json.data) ? json.data.length : 0;
+      return res.json({
+        providerMode: 'freellm_router',
+        state: 'connected',
+        testedAt,
+        latencyMs,
+        baseUrlUsed: validated.url,
+        availableModelsCount: count,
+        fallbackChain: getAutoFallbackModels('freellm_router', routingPolicy),
+        messageArabic: `تم التحقق فعلياً من الاتصال بـ ${validated.url} (${count} نموذج متاح · ${latencyMs}ms).`,
+      });
+    } catch (err) {
+      return res.json({
+        providerMode: 'freellm_router',
+        state: 'link_error',
+        testedAt,
+        latencyMs: Date.now() - started,
+        baseUrlUsed: validated.url,
+        messageArabic: `فشل الاتصال بـ ${validated.url}: ${err instanceof Error ? err.message.slice(0, 100) : 'تعذر الوصول'}`,
+      });
+    }
+  }
+
+  // Google AI Studio real live verification with automatic strongest-to-weaker fallback
+  if (!process.env.GEMINI_API_KEY) {
+    return res.json({
+      providerMode: 'google_ai_studio',
+      state: 'missing',
+      testedAt,
+      messageArabic: 'مفتاح GEMINI_API_KEY غير مُضاف في إعدادات الخادم (Secrets).',
+    });
+  }
+
+  const chain = getAutoFallbackModels('google_ai_studio', routingPolicy);
+  const attempts: string[] = [];
+
+  for (const model of chain) {
+    try {
+      const attemptStart = Date.now();
+      const ping = await ai.interactions.create({
+        model,
+        input: 'أجب بكلمة واحدة فقط: ok',
+        store: false,
+      });
+      const out = (ping.output_text || '').trim();
+      const latencyMs = Date.now() - attemptStart;
+      if (out) {
+        return res.json({
+          providerMode: 'google_ai_studio',
+          state: 'connected',
+          testedAt,
+          latencyMs,
+          verifiedModel: model,
+          fallbackChain: chain,
+          messageArabic: `تم اختبار المفتاح فعلياً ويعمل! استجاب النموذج الأقوى المتاح (${model}) خلال ${latencyMs}ms.`,
+        });
+      }
+      attempts.push(`${model}: استجابة فارغة`);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (/API_KEY_INVALID|PERMISSION_DENIED|401/.test(raw)) {
+        return res.json({
+          providerMode: 'google_ai_studio',
+          state: 'missing',
+          testedAt,
+          latencyMs: Date.now() - started,
+          fallbackChain: chain,
+          messageArabic: 'المفتاح موجود في Secrets لكن تم رفضه (غير صالح أو بدون صلاحية).',
+        });
+      }
+      attempts.push(`${model}: ${raw.slice(0, 70)}`);
+    }
+  }
+
+  return res.json({
+    providerMode: 'google_ai_studio',
+    state: 'link_error',
+    testedAt,
+    latencyMs: Date.now() - started,
+    fallbackChain: chain,
+    messageArabic: `المفتاح موجود لكن تعذر التشغيل حالياً (قد يكون حد الحصة أو الشبكة): ${attempts.join(' · ')}`,
   });
 });
 
@@ -250,49 +765,54 @@ app.post('/api/updates/check', async (req, res) => {
 // Suggest viral Arabic story topics matching the active reference style
 app.post('/api/suggest-topics', async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(400).json({
-        error: 'يرجى التحقق من تفعيل GEMINI_API_KEY في إعدادات المشروع (Secrets).',
-      });
-    }
     const {
       referenceStyle = '',
       targetDurationSec = 10,
       providerMode = 'google_ai_studio',
       routingPolicy = 'best_free_auto',
+      baseUrl = '',
     } = req.body ?? {};
 
-    const auto = selectAutoModel(providerMode, routingPolicy);
-    const interaction = await ai.interactions.create({
-      model: auto.textModel,
-      system_instruction:
-        'أنت كاتب محتوى عربي محترف متخصص في قصص "لو..." الكرتونية السريعة والساخرة. أرجع JSON فقط مطابقاً للمخطط المطلوب دون أي نص إضافي.',
-      input: `اقترح 4 مواضيع جذابة وسريعة لقصص كرتونية عربية بأسلوب المرجع التالي (المدة المستهدفة: ${Number(targetDurationSec) || 10} ثوانٍ):
+    const sys =
+      'أنت كاتب محتوى عربي محترف متخصص في قصص "لو..." الكرتونية السريعة والساخرة. أرجع JSON array فقط (حقول: title, hook, estimatedSec) دون أي نص إضافي.';
+    const prompt = `اقترح 4 مواضيع جذابة وسريعة لقصص كرتونية عربية بأسلوب المرجع التالي (المدة المستهدفة: ${Number(targetDurationSec) || 10} ثوانٍ):
 ${String(referenceStyle).slice(0, 1200)}
 
-اجعل كل موضوع بصيغة "لو ..." مع خطاف افتتاحي قصير جداً ومشوق.`,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string' },
-              hook: { type: 'string' },
-              estimatedSec: { type: 'integer' },
-            },
-            required: ['title', 'hook', 'estimatedSec'],
-          },
-        },
-      },
-      store: false,
-    });
+اجعل كل موضوع بصيغة "لو ..." مع خطاف افتتاحي قصير جداً ومشوق.`;
 
-    const jsonText = interaction.output_text?.trim() || '[]';
-    const topics = JSON.parse(jsonText);
-    res.json({ topics, modelUsed: auto.textModel });
+    const result =
+      providerMode === 'freellm_router'
+        ? await runOpenAICompatibleWithFallback({
+            baseUrlRaw: String(baseUrl || ''),
+            routingPolicy,
+            systemInstruction: sys,
+            input: prompt,
+          })
+        : await (async () => {
+            if (!process.env.GEMINI_API_KEY) {
+              throw new Error('مفتاح GEMINI_API_KEY غير مُضاف في إعدادات المشروع (Secrets).');
+            }
+            return runGeminiWithFallback({
+              routingPolicy,
+              systemInstruction: sys,
+              input: prompt,
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    hook: { type: 'string' },
+                    estimatedSec: { type: 'integer' },
+                  },
+                  required: ['title', 'hook', 'estimatedSec'],
+                },
+              },
+            });
+          })();
+
+    const topics = JSON.parse(result.text || '[]');
+    res.json({ topics, modelUsed: result.modelUsed });
   } catch (err) {
     const info = getAiErrorMessage(err);
     res.status(info.status).json({ error: info.message });
@@ -302,11 +822,6 @@ ${String(referenceStyle).slice(0, 1200)}
 // Generate full Arabic script structured by rapid visual beats & speakers
 app.post('/api/generate-script', async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(400).json({
-        error: 'يرجى التحقق من تفعيل GEMINI_API_KEY في إعدادات المشروع (Secrets).',
-      });
-    }
     const {
       topic,
       targetDurationSec = 10,
@@ -315,6 +830,7 @@ app.post('/api/generate-script', async (req, res) => {
       narratorName = 'الراوي',
       providerMode = 'google_ai_studio',
       routingPolicy = 'best_free_auto',
+      baseUrl = '',
     } = req.body ?? {};
 
     if (!topic || String(topic).trim().length < 3) {
@@ -324,64 +840,75 @@ app.post('/api/generate-script', async (req, res) => {
     const duration = Math.max(8, Math.min(180, Number(targetDurationSec) || 10));
     const approxWords = Math.round(duration * 2.7);
     const beatCount = Math.max(4, Math.min(16, Math.round(duration / 1.9)));
-    const auto = selectAutoModel(providerMode, routingPolicy);
 
-    const interaction = await ai.interactions.create({
-      model: auto.textModel,
-      system_instruction: `أنت كاتب سيناريو كرتوني عربي خبير بإيقاع القصص القصيرة السريعة.
+    const sys = `أنت كاتب سيناريو كرتوني عربي خبير بإيقاع القصص القصيرة السريعة.
 اكتب بلهجة: ${dialect}.
 اسم الراوي: ${narratorName}.
 قواعد المرجع:
 ${String(referenceStyle).slice(0, 1500)}
 
 التزم بأن تكون الجمل قصيرة وحماسية ومتوافقة مع مدة ${duration} ثانية (حوالي ${approxWords} كلمة موزعة على ${beatCount} مشاهد سريعة).
-اختر لكل مشهد suggestedTemplate واحداً فقط من: bedroom_dialogue, whatsapp_scroll, split_phones, bank_popup, office_exterior, boss_car.`,
-      input: `اكتب سكريبت كامل للموضوع التالي: "${String(topic).trim()}"`,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            beats: {
-              type: 'array',
-              items: {
+اختر لكل مشهد suggestedTemplate واحداً فقط من: bedroom_dialogue, whatsapp_scroll, split_phones, bank_popup, office_exterior, boss_car.
+أرجع JSON object فقط يحتوي على beats و plainTranscript.`;
+    const prompt = `اكتب سكريبت كامل للموضوع التالي: "${String(topic).trim()}"`;
+
+    const result =
+      providerMode === 'freellm_router'
+        ? await runOpenAICompatibleWithFallback({
+            baseUrlRaw: String(baseUrl || ''),
+            routingPolicy,
+            systemInstruction: sys,
+            input: prompt,
+          })
+        : await (async () => {
+            if (!process.env.GEMINI_API_KEY) {
+              throw new Error('مفتاح GEMINI_API_KEY غير مُضاف في إعدادات المشروع (Secrets).');
+            }
+            return runGeminiWithFallback({
+              routingPolicy,
+              systemInstruction: sys,
+              input: prompt,
+              schema: {
                 type: 'object',
                 properties: {
-                  speaker: { type: 'string' },
-                  text: { type: 'string' },
-                  visualHint: { type: 'string' },
-                  suggestedTemplate: {
-                    type: 'string',
-                    enum: [
-                      'bedroom_dialogue',
-                      'whatsapp_scroll',
-                      'split_phones',
-                      'bank_popup',
-                      'office_exterior',
-                      'boss_car',
-                    ],
+                  beats: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        speaker: { type: 'string' },
+                        text: { type: 'string' },
+                        visualHint: { type: 'string' },
+                        suggestedTemplate: {
+                          type: 'string',
+                          enum: [
+                            'bedroom_dialogue',
+                            'whatsapp_scroll',
+                            'split_phones',
+                            'bank_popup',
+                            'office_exterior',
+                            'boss_car',
+                          ],
+                        },
+                        durationHintSec: { type: 'number' },
+                      },
+                      required: [
+                        'speaker',
+                        'text',
+                        'visualHint',
+                        'suggestedTemplate',
+                        'durationHintSec',
+                      ],
+                    },
                   },
-                  durationHintSec: { type: 'number' },
+                  plainTranscript: { type: 'string' },
                 },
-                required: [
-                  'speaker',
-                  'text',
-                  'visualHint',
-                  'suggestedTemplate',
-                  'durationHintSec',
-                ],
+                required: ['beats', 'plainTranscript'],
               },
-            },
-            plainTranscript: { type: 'string' },
-          },
-          required: ['beats', 'plainTranscript'],
-        },
-      },
-      store: false,
-    });
+            });
+          })();
 
-    const data = JSON.parse(interaction.output_text?.trim() || '{}');
+    const data = JSON.parse(result.text || '{}');
     const beats = Array.isArray(data.beats)
       ? data.beats.map((b: Record<string, unknown>, idx: number) => ({
           id: `beat-${Date.now()}-${idx}`,
@@ -396,7 +923,7 @@ ${String(referenceStyle).slice(0, 1500)}
     res.json({
       beats,
       plainTranscript: String(data.plainTranscript || ''),
-      modelUsed: auto.textModel,
+      modelUsed: result.modelUsed,
     });
   } catch (err) {
     const info = getAiErrorMessage(err);
@@ -506,17 +1033,13 @@ app.post('/api/generate-tts', async (req, res) => {
 // Direct scenes / storyboard from sub-second aligned words matching reference style
 app.post('/api/generate-storyboard', async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(400).json({
-        error: 'يرجى التحقق من تفعيل GEMINI_API_KEY في إعدادات المشروع (Secrets).',
-      });
-    }
     const {
       words = [],
       totalDurationMs = 10000,
       referenceStyle = '',
       providerMode = 'google_ai_studio',
       routingPolicy = 'best_free_auto',
+      baseUrl = '',
     } = req.body ?? {};
 
     if (!Array.isArray(words) || words.length === 0) {
@@ -530,69 +1053,80 @@ app.post('/api/generate-storyboard', async (req, res) => {
       )
       .join(' | ');
 
-    const auto = selectAutoModel(providerMode, routingPolicy);
-    const interaction = await ai.interactions.create({
-      model: auto.textModel,
-      system_instruction: `أنت مخرج أنيميشن كرتوني عربي خبير بأسلوب فيديو المرجع (لقطات سريعة كل 1.5-2.5 ثانية).
+    const sys = `أنت مخرج أنيميشن كرتوني عربي خبير بأسلوب فيديو المرجع (لقطات سريعة كل 1.5-2.5 ثانية).
 قسّم الكلمات الموقّتة بالملي ثانية إلى مشاهد متصلة تغطي كامل المدة من 0 إلى ${Number(totalDurationMs)}ms بدون فجوات.
 القوالب المتاحة فقط: bedroom_dialogue, whatsapp_scroll, split_phones, bank_popup, office_exterior, boss_car.
 حركات الكاميرا المتاحة فقط: zoom_in, zoom_out, pan_left, pan_right, shake_pop, static_hold.
-أسلوب المرجع: ${String(referenceStyle).slice(0, 800)}`,
-      input: `الكلمات الموقّتة بالملي ثانية:\n${compactWords}`,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string' },
-              template: {
-                type: 'string',
-                enum: [
-                  'bedroom_dialogue',
-                  'whatsapp_scroll',
-                  'split_phones',
-                  'bank_popup',
-                  'office_exterior',
-                  'boss_car',
-                ],
-              },
-              startMs: { type: 'integer' },
-              endMs: { type: 'integer' },
-              speaker: { type: 'string' },
-              cameraMotion: {
-                type: 'string',
-                enum: [
-                  'zoom_in',
-                  'zoom_out',
-                  'pan_left',
-                  'pan_right',
-                  'shake_pop',
-                  'static_hold',
-                ],
-              },
-              captionSummary: { type: 'string' },
-              buildingName: { type: 'string' },
-              highlightAmount: { type: 'string' },
-            },
-            required: [
-              'title',
-              'template',
-              'startMs',
-              'endMs',
-              'speaker',
-              'cameraMotion',
-              'captionSummary',
-            ],
-          },
-        },
-      },
-      store: false,
-    });
+أرجع JSON array فقط.
+أسلوب المرجع: ${String(referenceStyle).slice(0, 800)}`;
+    const prompt = `الكلمات الموقّتة بالملي ثانية:\n${compactWords}`;
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
+    const result =
+      providerMode === 'freellm_router'
+        ? await runOpenAICompatibleWithFallback({
+            baseUrlRaw: String(baseUrl || ''),
+            routingPolicy,
+            systemInstruction: sys,
+            input: prompt,
+          })
+        : await (async () => {
+            if (!process.env.GEMINI_API_KEY) {
+              throw new Error('مفتاح GEMINI_API_KEY غير مُضاف في إعدادات المشروع (Secrets).');
+            }
+            return runGeminiWithFallback({
+              routingPolicy,
+              systemInstruction: sys,
+              input: prompt,
+              schema: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    template: {
+                      type: 'string',
+                      enum: [
+                        'bedroom_dialogue',
+                        'whatsapp_scroll',
+                        'split_phones',
+                        'bank_popup',
+                        'office_exterior',
+                        'boss_car',
+                      ],
+                    },
+                    startMs: { type: 'integer' },
+                    endMs: { type: 'integer' },
+                    speaker: { type: 'string' },
+                    cameraMotion: {
+                      type: 'string',
+                      enum: [
+                        'zoom_in',
+                        'zoom_out',
+                        'pan_left',
+                        'pan_right',
+                        'shake_pop',
+                        'static_hold',
+                      ],
+                    },
+                    captionSummary: { type: 'string' },
+                    buildingName: { type: 'string' },
+                    highlightAmount: { type: 'string' },
+                  },
+                  required: [
+                    'title',
+                    'template',
+                    'startMs',
+                    'endMs',
+                    'speaker',
+                    'cameraMotion',
+                    'captionSummary',
+                  ],
+                },
+              },
+            });
+          })();
+
+    const parsed = JSON.parse(result.text || '[]');
     const scenes = Array.isArray(parsed)
       ? parsed.map((s: Record<string, unknown>, idx: number) => ({
           id: `scene-${Date.now()}-${idx}`,
@@ -603,14 +1137,14 @@ app.post('/api/generate-storyboard', async (req, res) => {
           speaker: String(s.speaker || 'الراوي'),
           cameraMotion: String(s.cameraMotion || 'zoom_in'),
           captionSummary: String(s.captionSummary || ''),
-          buildingName: String(s.buildingName || 'مجموعة الراشد'),
-          highlightAmount: String(s.highlightAmount || '$1,000,000.00'),
+          buildingName: s.buildingName ? String(s.buildingName) : undefined,
+          highlightAmount: s.highlightAmount ? String(s.highlightAmount) : undefined,
           chatUnreadStart: 27 + idx * 3,
           chatUnreadEnd: 47,
         }))
       : [];
 
-    res.json({ scenes, modelUsed: auto.textModel });
+    res.json({ scenes, modelUsed: result.modelUsed });
   } catch (err) {
     const info = getAiErrorMessage(err);
     res.status(info.status).json({ error: info.message });
@@ -624,8 +1158,38 @@ async function startServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
+      plugins: [
+        {
+          name: 'disable-vite-client-ws-connect',
+          enforce: 'post',
+          transform(code, id) {
+            if (
+              id.includes('vite/dist/client/client.mjs') ||
+              id.includes('/@vite/client')
+            ) {
+              return code
+                .replace(
+                  'await wsTransport.connect(handlers);',
+                  'return; /* HMR WebSocket disabled in middleware mode */'
+                )
+                .replace(
+                  'await wsTransport.disconnect();',
+                  'return;'
+                )
+                .replace(
+                  'wsTransport.send(data);',
+                  '/* no-op when HMR WebSocket is disabled */'
+                );
+            }
+          },
+        },
+      ],
     });
     app.use(vite.middlewares);
   } else {

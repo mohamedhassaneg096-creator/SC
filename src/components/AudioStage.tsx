@@ -143,13 +143,15 @@ export function AudioStage({
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
-    const aligned = alignWordsToAudio(text, audio.durationMs, audio.envelope, defaultNarrator);
+    const targetDuration = audio.durationMs > 0 ? audio.durationMs : 10000;
+    const aligned = alignWordsToAudio(text, targetDuration, audio.envelope, defaultNarrator);
     onTranscriptUpdate(text, aligned);
     setStatusMsg(`تم استيراد التفريغ (${aligned.length} كلمة) ومزامنته مع الصوت.`);
   };
 
   const handleTranscriptTextChange = (nextText: string) => {
-    const aligned = alignWordsToAudio(nextText, audio.durationMs, audio.envelope, defaultNarrator);
+    const targetDuration = audio.durationMs > 0 ? audio.durationMs : 10000;
+    const aligned = alignWordsToAudio(nextText, targetDuration, audio.envelope, defaultNarrator);
     onTranscriptUpdate(nextText, aligned);
   };
 
@@ -271,16 +273,22 @@ export function AudioStage({
 
           <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-white/15 bg-[#0B0F17] p-5 text-center">
             <p className="text-sm font-medium text-slate-200 truncate max-w-full">
-              {audio.name}
+              {audio.name || 'لم يتم رفع ملف صوتي بعد'}
             </p>
-            <div className="flex h-12 w-full items-center gap-[2px] px-1">
-              {audio.envelope.map((v, i) => (
-                <div
-                  key={i}
-                  className="flex-1 rounded-full bg-teal-400/75"
-                  style={{ height: `${Math.max(12, v * 92)}%` }}
-                />
-              ))}
+            <div className="flex h-12 w-full items-center justify-center gap-[2px] px-1">
+              {audio.envelope.length === 0 ? (
+                <span className="text-xs text-slate-600">
+                  ارفع ملفاً صوتياً أو ولّد تعليقاً لعرض الموجة الصوتية
+                </span>
+              ) : (
+                audio.envelope.map((v, i) => (
+                  <div
+                    key={i}
+                    className="flex-1 rounded-full bg-teal-400/75"
+                    style={{ height: `${Math.max(12, v * 92)}%` }}
+                  />
+                ))
+              )}
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2">
               <button
@@ -389,50 +397,56 @@ export function AudioStage({
           </span>
         </div>
 
-        <div className="flex flex-wrap gap-2 max-h-56 overflow-y-auto pr-1">
-          {words.map((w) => {
-            const isActive = currentTimeMs >= w.startMs && currentTimeMs < w.endMs;
-            return (
-              <div
-                key={w.id}
-                className={`group flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-                  isActive
-                    ? 'border-amber-400 bg-amber-500/20 text-amber-100'
-                    : 'border-white/[0.08] bg-[#0B0F17] text-slate-200 hover:border-white/25'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => onSeek(w.startMs + 10)}
-                  className="font-display font-bold text-white hover:text-amber-300"
+        {words.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-white/10 bg-[#0B0F17] py-6 text-center text-xs text-slate-500">
+            لا توجد كلمات مفرّغة بعد. اكتب أو استورد التفريغ النصي بالخانة أعلاه لعرض التوقيت الدقيق لكل كلمة.
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2 max-h-56 overflow-y-auto pr-1">
+            {words.map((w) => {
+              const isActive = currentTimeMs >= w.startMs && currentTimeMs < w.endMs;
+              return (
+                <div
+                  key={w.id}
+                  className={`group flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
+                    isActive
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                      : 'border-white/[0.08] bg-[#0B0F17] text-slate-200 hover:border-white/25'
+                  }`}
                 >
-                  {w.word}
-                </button>
-                <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-                  {(w.startMs / 1000).toFixed(2)}s
-                </span>
-                <div className="hidden group-hover:flex items-center gap-0.5 text-[10px]">
                   <button
                     type="button"
-                    aria-label={`تقديم ${w.word} 100 ملي ثانية`}
-                    onClick={() => handleNudgeWord(w.id, -100)}
-                    className="rounded px-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    onClick={() => onSeek(w.startMs + 10)}
+                    className="font-display font-bold text-white hover:text-amber-300"
                   >
-                    -
+                    {w.word}
                   </button>
-                  <button
-                    type="button"
-                    aria-label={`تأخير ${w.word} 100 ملي ثانية`}
-                    onClick={() => handleNudgeWord(w.id, 100)}
-                    className="rounded px-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                  >
-                    +
-                  </button>
+                  <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                    {(w.startMs / 1000).toFixed(2)}s
+                  </span>
+                  <div className="hidden group-hover:flex items-center gap-0.5 text-[10px]">
+                    <button
+                      type="button"
+                      aria-label={`تقديم ${w.word} 100 ملي ثانية`}
+                      onClick={() => handleNudgeWord(w.id, -100)}
+                      className="rounded px-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      -
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`تأخير ${w.word} 100 ملي ثانية`}
+                      onClick={() => handleNudgeWord(w.id, 100)}
+                      className="rounded px-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    >
+                      +
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

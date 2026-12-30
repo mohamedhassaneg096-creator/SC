@@ -21,6 +21,7 @@ interface VideoStageProps {
   activeReference: ReferenceProfile;
   providerMode: 'google_ai_studio' | 'freellm_router';
   routingPolicy: 'best_free_auto' | 'balanced_auto';
+  freellmBaseUrl?: string;
   onScenesChange: (scenes: ShotScene[]) => void;
   onSelectScene: (id: string) => void;
   onSeek: (ms: number) => void;
@@ -52,6 +53,7 @@ export function VideoStage({
   activeReference,
   providerMode,
   routingPolicy,
+  freellmBaseUrl = '',
   onScenesChange,
   onSelectScene,
   onSeek,
@@ -81,6 +83,7 @@ export function VideoStage({
           referenceStyle: activeReference.writingStyleRules,
           providerMode,
           routingPolicy,
+          baseUrl: freellmBaseUrl,
         }),
       });
       const data = await res.json();
@@ -175,39 +178,45 @@ export function VideoStage({
           <h3 className="mb-1 text-xs font-semibold text-slate-400">
             قائمة اللقطات ({scenes.length})
           </h3>
-          {scenes.map((scene, idx) => {
-            const active = selectedScene?.id === scene.id;
-            return (
-              <button
-                key={scene.id}
-                type="button"
-                onClick={() => {
-                  onSelectScene(scene.id);
-                  onSeek(scene.startMs + 80);
-                }}
-                className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-right transition-colors ${
-                  active
-                    ? 'border-amber-500/70 bg-amber-500/10'
-                    : 'border-white/[0.06] bg-[#0B0F17] hover:border-white/20'
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs font-bold text-white font-display">
-                    <span className="font-mono text-[11px] text-amber-400 tabular-nums">
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
-                    <span className="truncate">{templateLabelArabic(scene.template)}</span>
+          {scenes.length === 0 ? (
+            <p className="py-6 text-center text-xs text-slate-500">
+              لا توجد لقطات بعد. أضف نصاً في المرحلة 01 أو 02 ثم اضغط «توزيع فوري» أو «إخراج ذكي للمشاهد».
+            </p>
+          ) : (
+            scenes.map((scene, idx) => {
+              const active = selectedScene?.id === scene.id;
+              return (
+                <button
+                  key={scene.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectScene(scene.id);
+                    onSeek(scene.startMs + 80);
+                  }}
+                  className={`flex items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-right transition-colors ${
+                    active
+                      ? 'border-amber-500/70 bg-amber-500/10'
+                      : 'border-white/[0.06] bg-[#0B0F17] hover:border-white/20'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-bold text-white font-display">
+                      <span className="font-mono text-[11px] text-amber-400 tabular-nums">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <span className="truncate">{templateLabelArabic(scene.template)}</span>
+                    </div>
+                    <p className="mt-0.5 truncate text-[11px] text-slate-400">
+                      {scene.captionSummary}
+                    </p>
                   </div>
-                  <p className="mt-0.5 truncate text-[11px] text-slate-400">
-                    {scene.captionSummary}
-                  </p>
-                </div>
-                <span className="font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
-                  {formatTimecodeMs(scene.startMs)}
-                </span>
-              </button>
-            );
-          })}
+                  <span className="font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+                    {formatTimecodeMs(scene.startMs)}
+                  </span>
+                </button>
+              );
+            })
+          )}
         </div>
 
         {/* Selected Shot Inspector */}
@@ -274,11 +283,12 @@ export function VideoStage({
                     <span>الرقم المميّز على الشاشة</span>
                     <input
                       type="text"
-                      value={selectedScene.highlightAmount || '$1,000,000.00'}
+                      value={selectedScene.highlightAmount || ''}
+                      placeholder="مثال: $1,000,000.00"
                       onChange={(e) =>
                         updateSelected({ highlightAmount: e.target.value })
                       }
-                      className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white focus:border-amber-500 focus:outline-none"
+                      className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
                     />
                   </label>
                 ) : (
@@ -286,11 +296,12 @@ export function VideoStage({
                     <span>اسم الشركة / المبنى</span>
                     <input
                       type="text"
-                      value={selectedScene.buildingName || 'مجموعة الراشد'}
+                      value={selectedScene.buildingName || ''}
+                      placeholder="اتركه فارغاً أو أدخل اسماً"
                       onChange={(e) =>
                         updateSelected({ buildingName: e.target.value })
                       }
-                      className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white focus:border-amber-500 focus:outline-none"
+                      className="rounded-lg border border-white/10 bg-[#0B0F17] px-3 py-2 text-sm text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
                     />
                   </label>
                 )}

@@ -127,6 +127,26 @@ const DEMO_TRANSCRIPT = `نورة: والله إنك مو طبيعي!
 الراوي: كل موظف يرسل رسالة صوتية ويطلع من القروب، والناس في السناب يصورون شاشة حساباتهم البنكية ويكتبون وداعاً للدوام للأبد!
 الراوي: نزل الشارع يشم هوا ومر من عند شركتهم مجموعة الراشد، لقى مديره أبو راشد واقف عند الباب يضحك بصوت عالي!`;
 
+export function createEmptyProject(referenceId?: string): ProjectState {
+  return {
+    topic: '',
+    targetDurationSec: 10,
+    beats: [],
+    rawTranscript: '',
+    words: [],
+    scenes: [],
+    activeReferenceId: referenceId || DEFAULT_REFERENCES[0].id,
+    audio: {
+      name: '',
+      durationMs: 0,
+      sampleRate: 0,
+      objectUrl: null,
+      source: 'empty',
+      envelope: [],
+    },
+  };
+}
+
 export function createInitialDemoProject(): ProjectState {
   const durationMs = 10000;
   const envelope = buildSyntheticEnvelope(durationMs, 36, 96);

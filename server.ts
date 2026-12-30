@@ -3,13 +3,15 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { GoogleGenAI } from '@google/genai';
 import { fileURLToPath } from 'url';
 import {
   classifyToolProbeState,
   computeSmartDelta,
   getAutoFallbackModels,
+  isSafeGitBranchName,
+  isSafeRelativeUpdatePath,
   parseGitHubRepoInput,
   selectAutoModel,
   shouldIgnoreDeltaPath,
@@ -21,6 +23,10 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const SERVER_BOOT_ID = crypto.randomUUID();
+let currentServer: ReturnType<typeof app.listen> | null = null;
+let updateInProgress = false;
+let restartScheduled = false;
 
 app.use(express.json({ limit: '30mb' }));
 
@@ -369,6 +375,7 @@ app.get('/api/health', (_req, res) => {
     ffmpegAvailable: ffmpeg.ok,
     ffprobeAvailable: ffprobe.ok,
     ffmpegVersion: ffmpeg.version,
+    bootId: SERVER_BOOT_ID,
     systemProbes,
   });
 });
@@ -652,113 +659,353 @@ app.post('/api/providers/test', async (req, res) => {
   });
 });
 
+// Shared helper: fetches GitHub tree and computes authoritative SHA-1 delta against local workspace
+async function fetchGitHubDelta(repoUrlRaw: string, requestedBranch?: string) {
+  const parsed = parseGitHubRepoInput(repoUrlRaw);
+  if (!parsed) {
+    throw Object.assign(
+      new Error('رابط أو اسم مستودع GitHub غير صالح. مثال: owner/repo أو https://github.com/owner/repo'),
+      { status: 400 }
+    );
+  }
+
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'LawStudio-SmartUpdater',
+  };
+
+  const metaRes = await fetch(
+    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`,
+    { headers, signal: AbortSignal.timeout(12000) }
+  );
+  if (!metaRes.ok) {
+    if (metaRes.status === 404) {
+      throw Object.assign(
+        new Error(`لم يتم العثور على المستودع ${parsed.owner}/${parsed.repo} أو أنه مستودع خاص.`),
+        { status: 404 }
+      );
+    }
+    if (metaRes.status === 403) {
+      throw Object.assign(
+        new Error('تم بلوغ حد طلبات GitHub API المؤقت. يرجى المحاولة بعد قليل.'),
+        { status: 429 }
+      );
+    }
+    throw Object.assign(
+      new Error(`تعذر الوصول إلى GitHub (رمز ${metaRes.status}).`),
+      { status: metaRes.status }
+    );
+  }
+
+  const repoMeta = (await metaRes.json()) as { default_branch?: string };
+  const branch = String(requestedBranch || parsed.branch || repoMeta.default_branch || 'main').trim();
+  if (!isSafeGitBranchName(branch)) {
+    throw Object.assign(new Error('اسم الفرع غير صالح.'), { status: 400 });
+  }
+
+  const branchRes = await fetch(
+    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/branches/${encodeURIComponent(branch)}`,
+    { headers, signal: AbortSignal.timeout(12000) }
+  );
+  if (!branchRes.ok) {
+    throw Object.assign(
+      new Error(`الفرع "${branch}" غير موجود في المستودع ${parsed.owner}/${parsed.repo}.`),
+      { status: 404 }
+    );
+  }
+
+  const branchData = (await branchRes.json()) as {
+    commit?: {
+      sha?: string;
+      commit?: {
+        message?: string;
+        author?: { date?: string };
+        tree?: { sha?: string };
+      };
+    };
+  };
+
+  const fullCommitSha = branchData.commit?.sha || '';
+  if (!/^[a-f0-9]{40}$/i.test(fullCommitSha)) {
+    throw Object.assign(new Error('تعذر قراءة بصمة الإصدار (commit SHA) من GitHub.'), { status: 502 });
+  }
+  const treeSha = branchData.commit?.commit?.tree?.sha || fullCommitSha;
+  const commitMessage = (branchData.commit?.commit?.message || '').split('\n')[0];
+  const commitDate = branchData.commit?.commit?.author?.date || '';
+
+  const treeRes = await fetch(
+    `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/git/trees/${encodeURIComponent(treeSha)}?recursive=1`,
+    { headers, signal: AbortSignal.timeout(15000) }
+  );
+  if (!treeRes.ok) {
+    throw Object.assign(new Error('تعذر قراءة شجرة ملفات المستودع من GitHub.'), { status: 502 });
+  }
+
+  const treeData = (await treeRes.json()) as {
+    tree?: Array<{ path?: string; type?: string; sha?: string }>;
+  };
+
+  const remoteMap: Record<string, string> = {};
+  for (const item of treeData.tree || []) {
+    if (item.type === 'blob' && item.path && item.sha && isSafeRelativeUpdatePath(item.path)) {
+      remoteMap[item.path] = item.sha;
+    }
+  }
+
+  const rootDir = path.resolve(__dirname);
+  const localMap = collectLocalFileHashes(rootDir);
+  const delta = computeSmartDelta(localMap, remoteMap);
+
+  return {
+    owner: parsed.owner,
+    repo: parsed.repo,
+    branch,
+    fullCommitSha,
+    commitMessage,
+    commitDate,
+    delta,
+    localCount: Object.keys(localMap).length,
+    remoteCount: Object.keys(remoteMap).length,
+  };
+}
+
+function resolveConfinedPath(rootDir: string, relPath: string): string | null {
+  if (!isSafeRelativeUpdatePath(relPath)) return null;
+  const base = path.resolve(rootDir);
+  const resolved = path.resolve(base, relPath);
+  if (!resolved.startsWith(base + path.sep)) return null;
+  return resolved;
+}
+
+function scheduleServerRestart(rootDir: string): 'self' | 'reload' {
+  // On managed cloud hosts, reload the UI cleanly without killing the host supervisor
+  if (process.env.K_SERVICE) {
+    return 'reload';
+  }
+  if (restartScheduled) return 'self';
+  restartScheduled = true;
+
+  setTimeout(() => {
+    let launched = false;
+    const launchReplacement = () => {
+      if (launched) return;
+      launched = true;
+      try {
+        const child = spawn(
+          process.execPath,
+          [...process.execArgv, ...process.argv.slice(1)],
+          {
+            cwd: rootDir,
+            detached: true,
+            stdio: 'ignore',
+            env: process.env,
+          }
+        );
+        child.unref();
+      } catch (err) {
+        console.error('Failed to spawn updated server process:', err);
+      } finally {
+        process.exit(0);
+      }
+    };
+
+    if (currentServer) {
+      currentServer.close(() => launchReplacement());
+      // Failsafe in case keep-alive sockets linger
+      setTimeout(() => launchReplacement(), 1800).unref();
+    } else {
+      launchReplacement();
+    }
+  }, 650);
+
+  return 'self';
+}
+
 // Smart GitHub Delta Update Checker (compares local Git Blob SHA-1 vs remote GitHub tree)
 app.post('/api/updates/check', async (req, res) => {
   try {
     const { repoUrl = '', branch: requestedBranch } = req.body ?? {};
-    const parsed = parseGitHubRepoInput(String(repoUrl));
-    if (!parsed) {
-      return res.status(400).json({
-        error: 'رابط أو اسم مستودع GitHub غير صالح. مثال: owner/repo أو https://github.com/owner/repo',
-      });
-    }
-
-    const headers: Record<string, string> = {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': 'LawStudio-SmartUpdater',
-    };
-
-    const metaRes = await fetch(
-      `https://api.github.com/repos/${parsed.owner}/${parsed.repo}`,
-      { headers }
+    const info = await fetchGitHubDelta(
+      String(repoUrl),
+      requestedBranch ? String(requestedBranch) : undefined
     );
-    if (!metaRes.ok) {
-      if (metaRes.status === 404) {
-        return res.status(404).json({
-          error: `لم يتم العثور على المستودع ${parsed.owner}/${parsed.repo} أو أنه مستودع خاص.`,
-        });
-      }
-      if (metaRes.status === 403) {
-        return res.status(429).json({
-          error: 'تم بلوغ حد طلبات GitHub API المؤقت. يرجى المحاولة بعد قليل.',
-        });
-      }
-      return res.status(metaRes.status).json({
-        error: `تعذر الوصول إلى GitHub (رمز ${metaRes.status}).`,
-      });
-    }
-
-    const repoMeta = (await metaRes.json()) as { default_branch?: string };
-    const branch = String(requestedBranch || parsed.branch || repoMeta.default_branch || 'main').trim();
-
-    const branchRes = await fetch(
-      `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/branches/${encodeURIComponent(branch)}`,
-      { headers }
-    );
-    if (!branchRes.ok) {
-      return res.status(404).json({
-        error: `الفرع "${branch}" غير موجود في المستودع ${parsed.owner}/${parsed.repo}.`,
-      });
-    }
-
-    const branchData = (await branchRes.json()) as {
-      commit?: {
-        sha?: string;
-        commit?: {
-          message?: string;
-          author?: { date?: string };
-          tree?: { sha?: string };
-        };
-      };
-    };
-
-    const commitSha = branchData.commit?.sha || '';
-    const treeSha = branchData.commit?.commit?.tree?.sha || commitSha;
-    const commitMessage = (branchData.commit?.commit?.message || '').split('\n')[0];
-    const commitDate = branchData.commit?.commit?.author?.date || '';
-
-    const treeRes = await fetch(
-      `https://api.github.com/repos/${parsed.owner}/${parsed.repo}/git/trees/${treeSha}?recursive=1`,
-      { headers }
-    );
-    if (!treeRes.ok) {
-      return res.status(502).json({ error: 'تعذر قراءة شجرة ملفات المستودع من GitHub.' });
-    }
-
-    const treeData = (await treeRes.json()) as {
-      tree?: Array<{ path?: string; type?: string; sha?: string }>;
-    };
-
-    const remoteMap: Record<string, string> = {};
-    for (const item of treeData.tree || []) {
-      if (item.type === 'blob' && item.path && item.sha && !shouldIgnoreDeltaPath(item.path)) {
-        remoteMap[item.path] = item.sha;
-      }
-    }
-
-    const localMap = collectLocalFileHashes(path.resolve(__dirname));
-    const delta = computeSmartDelta(localMap, remoteMap);
 
     res.json({
-      owner: parsed.owner,
-      repo: parsed.repo,
-      branch,
-      remoteCommitSha: commitSha.slice(0, 8),
-      remoteCommitMessage: commitMessage,
-      remoteCommitDate: commitDate,
+      owner: info.owner,
+      repo: info.repo,
+      branch: info.branch,
+      remoteCommitSha: info.fullCommitSha.slice(0, 8),
+      remoteCommitMessage: info.commitMessage,
+      remoteCommitDate: info.commitDate,
       checkedAt: new Date().toISOString(),
-      added: delta.added,
-      modified: delta.modified,
-      deleted: delta.deleted,
-      unchangedCount: delta.unchangedCount,
-      totalLocalFiles: Object.keys(localMap).length,
-      totalRemoteFiles: Object.keys(remoteMap).length,
-      needsDependencyInstall: delta.needsDependencyInstall,
+      added: info.delta.added,
+      modified: info.delta.modified,
+      deleted: info.delta.deleted,
+      unchangedCount: info.delta.unchangedCount,
+      totalLocalFiles: info.localCount,
+      totalRemoteFiles: info.remoteCount,
+      needsDependencyInstall: info.delta.needsDependencyInstall,
     });
   } catch (err) {
-    res.status(500).json({
-      error: `تعذر فحص التحديثات: ${err instanceof Error ? err.message : 'خطأ غير متوقع'}`,
+    const status = Number((err as { status?: number }).status) || 500;
+    res.status(status).json({
+      error: err instanceof Error ? err.message : 'تعذر فحص التحديثات من GitHub',
     });
+  }
+});
+
+// Apply smart GitHub delta update atomically and automatically restart the app
+app.post('/api/updates/apply', async (req, res) => {
+  if (updateInProgress) {
+    return res.status(409).json({ error: 'يوجد تحديث قيد التطبيق حالياً، يرجى الانتظار.' });
+  }
+  updateInProgress = true;
+
+  try {
+    const { repoUrl = '', branch: requestedBranch, applyDeletes = true } = req.body ?? {};
+    const info = await fetchGitHubDelta(
+      String(repoUrl),
+      requestedBranch ? String(requestedBranch) : undefined
+    );
+    const rootDir = path.resolve(__dirname);
+
+    const filesToPull = [...info.delta.added, ...info.delta.modified];
+    const filesToDelete = applyDeletes ? info.delta.deleted : [];
+
+    if (filesToPull.length === 0 && filesToDelete.length === 0) {
+      return res.json({
+        ok: true,
+        targetCommitSha: info.fullCommitSha.slice(0, 8),
+        appliedAdded: 0,
+        appliedModified: 0,
+        appliedDeleted: 0,
+        skippedCount: info.delta.unchangedCount,
+        installedDeps: false,
+        restarting: false,
+        restartMode: 'reload',
+        previousBootId: SERVER_BOOT_ID,
+        messageArabic: 'الأداة محدّثة بالكامل بالفعل ولا توجد ملفات بحاجة للتعديل.',
+      });
+    }
+
+    // Download all changed files into memory first so partial failures never corrupt workspace
+    const stagedWrites: Array<{ absPath: string; relPath: string; buffer: Buffer; isNew: boolean }> = [];
+    for (const item of filesToPull) {
+      const absPath = resolveConfinedPath(rootDir, item.path);
+      if (!absPath) continue;
+
+      if (fs.existsSync(absPath) && fs.lstatSync(absPath).isSymbolicLink()) {
+        continue;
+      }
+
+      const encodedPath = item.path
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(info.owner)}/${encodeURIComponent(info.repo)}/${info.fullCommitSha}/${encodedPath}`;
+
+      const fileRes = await fetch(rawUrl, {
+        headers: { 'User-Agent': 'LawStudio-SmartUpdater' },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!fileRes.ok) {
+        return res.status(502).json({
+          error: `تعذر تحميل الملف "${item.path}" من GitHub (رمز ${fileRes.status}). لم يتم تعديل ملفاتك المحلية.`,
+        });
+      }
+
+      const arrayBuf = await fileRes.arrayBuffer();
+      if (arrayBuf.byteLength > 10 * 1024 * 1024) {
+        return res.status(400).json({
+          error: `حجم الملف "${item.path}" يتجاوز الحد الآمن (10MB). تم إلغاء التطبيق.`,
+        });
+      }
+
+      stagedWrites.push({
+        absPath,
+        relPath: item.path,
+        buffer: Buffer.from(arrayBuf),
+        isNew: item.status === 'added',
+      });
+    }
+
+    // Commit staged writes atomically
+    let appliedAdded = 0;
+    let appliedModified = 0;
+    for (const entry of stagedWrites) {
+      const dir = path.dirname(entry.absPath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${entry.absPath}.lawupdate.tmp`;
+      fs.writeFileSync(tmpPath, entry.buffer);
+      fs.renameSync(tmpPath, entry.absPath);
+      if (entry.isNew) appliedAdded++;
+      else appliedModified++;
+    }
+
+    // Safely remove deleted files strictly inside rootDir
+    let appliedDeleted = 0;
+    for (const item of filesToDelete) {
+      const absPath = resolveConfinedPath(rootDir, item.path);
+      if (!absPath || !fs.existsSync(absPath)) continue;
+      const stat = fs.lstatSync(absPath);
+      if (stat.isFile()) {
+        fs.unlinkSync(absPath);
+        appliedDeleted++;
+      }
+    }
+
+    // Only run npm install when package.json actually changed
+    let installedDeps = false;
+    if (info.delta.needsDependencyInstall) {
+      try {
+        if (process.platform === 'win32') {
+          execFileSync('cmd.exe', ['/d', '/s', '/c', 'npm install'], {
+            cwd: rootDir,
+            stdio: 'pipe',
+            timeout: 180000,
+          });
+        } else {
+          execFileSync('npm', ['install'], {
+            cwd: rootDir,
+            stdio: 'pipe',
+            timeout: 180000,
+          });
+        }
+        installedDeps = true;
+      } catch (depErr) {
+        const stderr = String((depErr as { stderr?: Buffer | string }).stderr || '');
+        const msg = stderr.trim().slice(0, 260) || (depErr instanceof Error ? depErr.message : '');
+        return res.status(500).json({
+          error: `تم تحديث الملفات لكن فشل تثبيت الحزم (npm install): ${msg}`,
+        });
+      }
+    }
+
+    const restartMode = scheduleServerRestart(rootDir);
+    return res.json({
+      ok: true,
+      targetCommitSha: info.fullCommitSha.slice(0, 8),
+      appliedAdded,
+      appliedModified,
+      appliedDeleted,
+      skippedCount: info.delta.unchangedCount,
+      installedDeps,
+      restarting: true,
+      restartMode,
+      previousBootId: SERVER_BOOT_ID,
+      messageArabic:
+        restartMode === 'self'
+          ? 'تم تطبيق التحديث بنجاح — جاري إغلاق الأداة وإعادة تشغيلها تلقائياً...'
+          : 'تم تطبيق التحديث بنجاح — جاري إعادة تحميل الواجهة...',
+    });
+  } catch (err) {
+    const status = Number((err as { status?: number }).status) || 500;
+    return res.status(status).json({
+      error: err instanceof Error ? err.message : 'تعذر تطبيق التحديث الذكي.',
+    });
+  } finally {
+    updateInProgress = false;
   }
 });
 
@@ -1206,7 +1453,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  currentServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Law Studio server running on http://localhost:${PORT}`);
   });
 }

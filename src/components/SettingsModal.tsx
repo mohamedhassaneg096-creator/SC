@@ -5,9 +5,11 @@ import {
   Check,
   CheckCircle2,
   CircleDashed,
+  Copy,
   Film,
   Loader2,
   Plus,
+  RefreshCw,
   Shield,
   Trash2,
   X,
@@ -45,6 +47,7 @@ interface SettingsModalProps {
   onFreellmBaseUrlChange: (url: string) => void;
   onTestProvider: (mode: 'google_ai_studio' | 'freellm_router') => Promise<void>;
   onRunFullToolProbe: () => Promise<void>;
+  onRefreshHealth?: () => Promise<ProviderStatus | null>;
 }
 
 const TOOL_CATEGORY_LABELS: Record<DetailedToolProbe['category'], string> = {
@@ -116,8 +119,11 @@ export function SettingsModal({
   onFreellmBaseUrlChange,
   onTestProvider,
   onRunFullToolProbe,
+  onRefreshHealth,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<'references' | 'api' | 'tools'>('references');
+  const [copiedEnv, setCopiedEnv] = useState(false);
+  const [refreshingKeyStatus, setRefreshingKeyStatus] = useState(false);
   const activeRef =
     references.find((r) => r.id === activeReferenceId) || references[0];
   const fallbackChain = getAutoFallbackModels(providerMode, routingPolicy);
@@ -125,6 +131,37 @@ export function SettingsModal({
   const activeStateMeta = renderStateMeta(activeTestResult?.state ?? 'untested');
 
   if (!open) return null;
+
+  const activeEnvVarName =
+    providerMode === 'freellm_router' ? 'FREELLM_API_KEY' : 'GEMINI_API_KEY';
+  const activeKeyConfigured =
+    providerMode === 'freellm_router'
+      ? Boolean(providerStatus?.freellmKeyConfigured)
+      : Boolean(providerStatus?.geminiKeyConfigured);
+  const envTemplate =
+    providerMode === 'freellm_router'
+      ? `FREELLM_API_KEY=\nFREELLM_BASE_URL=${freellmBaseUrl.trim() || 'https://openrouter.ai/api/v1'}`
+      : 'GEMINI_API_KEY=';
+
+  const handleCopyEnvTemplate = async () => {
+    try {
+      await navigator.clipboard.writeText(envTemplate);
+      setCopiedEnv(true);
+      setTimeout(() => setCopiedEnv(false), 2000);
+    } catch {
+      // Ignore clipboard failures in restricted contexts
+    }
+  };
+
+  const handleRefreshKeyStatus = async () => {
+    if (!onRefreshHealth || refreshingKeyStatus) return;
+    setRefreshingKeyStatus(true);
+    try {
+      await onRefreshHealth();
+    } finally {
+      setRefreshingKeyStatus(false);
+    }
+  };
 
   const connectedCount = detailedToolProbes.filter((t) => t.state === 'connected').length;
   const linkErrorCount = detailedToolProbes.filter((t) => t.state === 'link_error').length;
@@ -428,12 +465,81 @@ export function SettingsModal({
 
           {tab === 'api' && (
             <div className="flex flex-col gap-5">
-              {/* Honest privacy note for keys */}
-              <div className="flex items-start gap-3 rounded-xl border border-white/10 bg-[#0B0F17] p-4 text-xs text-slate-300 leading-relaxed">
-                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-teal-400" />
-                <p>
-                  لحماية مفاتيحك، لا تُكتب مفاتيح API داخل واجهة المتصفح بل تُحفظ بأمان على الخادم عبر إعدادات <span className="font-mono text-white" dir="ltr">Secrets</span> (<span className="font-mono text-slate-200" dir="ltr">GEMINI_API_KEY</span> لـ Google AI Studio، و<span className="font-mono text-slate-200" dir="ltr">FREELLM_API_KEY</span> لـ FreeLLM). ولا تظهر أي علامة اتصال خضراء إلا بعد تشغيل اختبار فعلي ناجح.
+              {/* Clear secure key setup card (no raw API key inputs in browser UI) */}
+              <div className="rounded-xl border border-teal-500/25 bg-[#0B0F17] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Shield className="h-4 w-4 shrink-0 text-teal-400" />
+                    <h3 className="font-display text-sm font-bold text-white">
+                      أين أضع مفتاح الـ API بأمان؟
+                    </h3>
+                  </div>
+                  <span className="rounded-md border border-white/10 bg-[#131A26] px-2.5 py-1 text-[11px] font-semibold text-slate-300">
+                    <bdi>{activeEnvVarName}</bdi>:{' '}
+                    <span className={activeKeyConfigured ? 'text-emerald-300' : 'text-amber-300'}>
+                      {activeKeyConfigured ? 'مُضاف على الخادم' : 'غير مُضاف بعد'}
+                    </span>
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  لحماية مفتاحك من التسريب، لا يقبل المتصفح لصق المفتاح مباشرة داخل الصفحة. يُحفظ المفتاح دائماً على الخادم فقط:
                 </p>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
+                  <div className="rounded-lg border border-white/[0.07] bg-[#131A26] p-3 space-y-1.5">
+                    <div className="font-bold text-white">1. هنا في المنصة</div>
+                    <p className="text-slate-400 leading-relaxed">
+                      افتح <span className="text-slate-200 font-semibold">Settings ← Secrets</span> ثم أضف متغير باسم{' '}
+                      <span className="font-mono text-amber-300" dir="ltr">{activeEnvVarName}</span> وألصق المفتاح داخله.
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-white/[0.07] bg-[#131A26] p-3 space-y-1.5">
+                    <div className="font-bold text-white">2. على جهازك (ملف .env)</div>
+                    <p className="text-slate-400 leading-relaxed">
+                      افتح ملف <span className="font-mono text-slate-200" dir="ltr">.env</span> في مجلد الأداة وألصق المفتاح بعد علامة <span className="font-mono text-white" dir="ltr">=</span> ثم أعد تشغيل الأداة.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <code
+                    dir="ltr"
+                    className="rounded-md border border-white/[0.08] bg-[#131A26] px-3 py-1.5 font-mono text-[11px] text-slate-200 whitespace-pre-wrap"
+                  >
+                    {envTemplate}
+                  </code>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyEnvTemplate}
+                      className="flex h-8 items-center gap-1.5 rounded-md border border-white/15 bg-white/5 px-3 text-xs font-semibold text-slate-200 hover:bg-white/10 whitespace-nowrap"
+                    >
+                      {copiedEnv ? (
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>{copiedEnv ? 'تم النسخ' : 'نسخ قالب .env'}</span>
+                    </button>
+                    {onRefreshHealth && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshKeyStatus}
+                        disabled={refreshingKeyStatus}
+                        className="flex h-8 items-center gap-1.5 rounded-md border border-white/15 bg-white/5 px-3 text-xs font-semibold text-slate-200 hover:bg-white/10 disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {refreshingKeyStatus ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                        <span>تحديث الحالة</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Provider choice */}

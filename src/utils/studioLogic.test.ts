@@ -11,6 +11,8 @@ import {
   generateDesktopInstallerScript,
   generateSmartUpdateScript,
   getAutoFallbackModels,
+  isSafeGitBranchName,
+  isSafeRelativeUpdatePath,
   parseGitHubRepoInput,
   parseTimecodeToMs,
   parseTranscriptInput,
@@ -203,5 +205,39 @@ test('classifyToolProbeState strictly distinguishes untested, connected, link_er
     classifyToolProbeState({ tested: true, installed: true, linked: true }),
     'connected'
   );
+});
+
+test('isSafeGitBranchName and isSafeRelativeUpdatePath reject traversal, secrets, and invalid paths', () => {
+  assert.equal(isSafeGitBranchName('main'), true);
+  assert.equal(isSafeGitBranchName('feature/smart-update_1'), true);
+  assert.equal(isSafeGitBranchName('../secret'), false);
+  assert.equal(isSafeGitBranchName('main;rm -rf /'), false);
+  assert.equal(isSafeGitBranchName(''), false);
+
+  assert.equal(isSafeRelativeUpdatePath('src/App.tsx'), true);
+  assert.equal(isSafeRelativeUpdatePath('package.json'), true);
+  assert.equal(isSafeRelativeUpdatePath('.env.example'), true);
+  assert.equal(isSafeRelativeUpdatePath('.env'), false);
+  assert.equal(isSafeRelativeUpdatePath('.env.production'), false);
+  assert.equal(isSafeRelativeUpdatePath('../outside.ts'), false);
+  assert.equal(isSafeRelativeUpdatePath('/etc/passwd'), false);
+  assert.equal(isSafeRelativeUpdatePath('C:\\Windows\\system32\\cmd.exe'), false);
+  assert.equal(isSafeRelativeUpdatePath('node_modules/pkg/index.js'), false);
+  assert.equal(isSafeRelativeUpdatePath('.git/config'), false);
+
+  const winScript = generateSmartUpdateScript(
+    'windows',
+    'owner/repo',
+    'main',
+    {
+      added: [],
+      modified: [{ path: 'package.json' }],
+      deleted: [],
+      needsDependencyInstall: true,
+    },
+    true
+  );
+  assert.ok(winScript.includes('if errorlevel 1'));
+  assert.ok(winScript.includes('exit /b 1'));
 });
 

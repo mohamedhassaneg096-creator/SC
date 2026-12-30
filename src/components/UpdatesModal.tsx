@@ -8,10 +8,11 @@ import {
   GitBranch,
   Loader2,
   RefreshCw,
+  RotateCw,
   ShieldCheck,
   X,
 } from 'lucide-react';
-import type { SmartUpdateReport } from '../types/studio';
+import type { SmartUpdateApplyResult, SmartUpdateReport } from '../types/studio';
 import { generateSmartUpdateScript } from '../utils/studioLogic';
 
 interface UpdatesModalProps {
@@ -32,6 +33,8 @@ export function UpdatesModal({
   onBranchChange,
 }: UpdatesModalProps) {
   const [checking, setChecking] = useState(false);
+  const [applyPhase, setApplyPhase] = useState<'idle' | 'applying' | 'restarting' | 'reloading'>('idle');
+  const [applyNotice, setApplyNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [report, setReport] = useState<SmartUpdateReport | null>(null);
   const [applyDeletes, setApplyDeletes] = useState(true);
@@ -39,8 +42,81 @@ export function UpdatesModal({
 
   if (!open) return null;
 
+  const isBusy = checking || applyPhase !== 'idle';
+
+  const waitForRestartAndReload = async (previousBootId: string, restartMode: 'self' | 'reload') => {
+    if (restartMode === 'reload') {
+      setApplyPhase('reloading');
+      setApplyNotice('تم تطبيق التحديث! جاري إعادة تحميل الواجهة...');
+      setTimeout(() => window.location.reload(), 900);
+      return;
+    }
+
+    setApplyPhase('restarting');
+    setApplyNotice('جاري إغلاق الأداة وإعادة تشغيلها تلقائياً لتطبيق التحديث...');
+    const deadline = Date.now() + 45000;
+
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1200));
+      try {
+        const res = await fetch('/api/health', { cache: 'no-store' });
+        if (res.ok) {
+          const health = (await res.json()) as { ok?: boolean; bootId?: string };
+          if (health.ok && (!previousBootId || (health.bootId && health.bootId !== previousBootId))) {
+            setApplyPhase('reloading');
+            setApplyNotice('تم إعادة تشغيل الأداة بنجاح! جاري تحديث الواجهة...');
+            setTimeout(() => window.location.reload(), 500);
+            return;
+          }
+        }
+      } catch {
+        // Server is expected to briefly drop connections during self-restart
+      }
+    }
+
+    setApplyPhase('idle');
+    setApplyNotice(null);
+    setErrorMsg('تم تطبيق التحديث وإرسال أمر إعادة التشغيل، لكن استغرقت العودة وقتاً أطول من المعتاد. أعد فتح الصفحة بعد لحظات.');
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!report || isBusy) return;
+    setErrorMsg(null);
+    setApplyNotice('جاري تنزيل وتطبيق الملفات المتغيّرة فقط...');
+    setApplyPhase('applying');
+
+    try {
+      const res = await fetch('/api/updates/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoUrl: `${report.owner}/${report.repo}`,
+          branch: report.branch,
+          applyDeletes,
+        }),
+      });
+      const data = (await res.json()) as SmartUpdateApplyResult & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'تعذر تطبيق التحديث الذكي.');
+      }
+
+      if (!data.restarting) {
+        setApplyPhase('idle');
+        setApplyNotice(data.messageArabic || 'الأداة محدّثة بالكامل بالفعل.');
+        return;
+      }
+
+      await waitForRestartAndReload(data.previousBootId, data.restartMode);
+    } catch (err) {
+      setApplyPhase('idle');
+      setApplyNotice(null);
+      setErrorMsg(err instanceof Error ? err.message : 'تعذر تطبيق التحديث وإعادة التشغيل.');
+    }
+  };
+
   const handleCheckUpdates = async () => {
     setErrorMsg(null);
+    setApplyNotice(null);
     if (!repoUrl.trim()) {
       setErrorMsg('أدخل رابط مستودع GitHub أو اسم المستودع بصيغة owner/repo أولاً.');
       return;
@@ -168,7 +244,7 @@ export function UpdatesModal({
               <button
                 type="button"
                 onClick={handleCheckUpdates}
-                disabled={checking}
+                disabled={isBusy}
                 className="flex h-10 items-center gap-2 rounded-lg bg-amber-500 px-5 font-display text-sm font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {checking ? (
@@ -179,6 +255,31 @@ export function UpdatesModal({
                 <span>فحص التغييرات الذكي</span>
               </button>
             </div>
+
+            {applyPhase !== 'idle' && (
+              <div
+                data-testid="update-restart-banner"
+                className="flex items-center gap-3 rounded-lg border border-teal-500/35 bg-teal-500/10 px-4 py-3 text-xs text-teal-100"
+              >
+                <Loader2 className="h-4 w-4 animate-spin text-teal-400 shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-bold text-white">
+                    {applyPhase === 'applying'
+                      ? 'تطبيق التحديث الذكي...'
+                      : applyPhase === 'restarting'
+                        ? 'إعادة تشغيل الأداة تلقائياً...'
+                        : 'إعادة تحميل الواجهة...'}
+                  </p>
+                  {applyNotice && <p className="mt-0.5 text-teal-200">{applyNotice}</p>}
+                </div>
+              </div>
+            )}
+
+            {applyPhase === 'idle' && applyNotice && (
+              <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                {applyNotice}
+              </p>
+            )}
 
             {errorMsg && (
               <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -277,6 +378,22 @@ export function UpdatesModal({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        data-testid="apply-update-btn"
+                        disabled={isBusy}
+                        onClick={handleApplyUpdate}
+                        className="flex h-9 items-center gap-2 rounded-lg bg-amber-500 px-4 font-display text-xs font-bold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        {applyPhase !== 'idle' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RotateCw className="h-3.5 w-3.5" />
+                        )}
+                        <span>تطبيق التحديث</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
                         onClick={() =>
                           downloadFile(
                             'smart-update.bat',
@@ -289,7 +406,7 @@ export function UpdatesModal({
                             )
                           )
                         }
-                        className="flex h-8 items-center gap-1.5 rounded-md bg-teal-500 px-3 text-xs font-bold text-slate-950 hover:bg-teal-400 whitespace-nowrap shrink-0"
+                        className="flex h-9 items-center gap-1.5 rounded-md bg-teal-500/90 px-3 text-xs font-bold text-slate-950 hover:bg-teal-400 disabled:opacity-60 whitespace-nowrap shrink-0"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>تحديث Windows الذكي (.bat)</span>

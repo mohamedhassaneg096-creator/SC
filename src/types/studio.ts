@@ -150,6 +150,7 @@ export interface ProviderStatus {
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
   ffmpegVersion?: string;
+  bootId?: string;
   systemProbes?: SystemToolProbe[];
 }
 
@@ -175,6 +176,20 @@ export interface SmartUpdateReport {
   totalLocalFiles: number;
   totalRemoteFiles: number;
   needsDependencyInstall: boolean;
+}
+
+export interface SmartUpdateApplyResult {
+  ok: boolean;
+  targetCommitSha: string;
+  appliedAdded: number;
+  appliedModified: number;
+  appliedDeleted: number;
+  skippedCount: number;
+  installedDeps: boolean;
+  restarting: boolean;
+  restartMode: 'self' | 'reload';
+  previousBootId: string;
+  messageArabic: string;
 }
 
 export interface ToolchainItem {

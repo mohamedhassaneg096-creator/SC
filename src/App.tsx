@@ -1035,6 +1035,7 @@ export default function App() {
         onFreellmBaseUrlChange={setFreellmBaseUrl}
         onTestProvider={handleTestProvider}
         onRunFullToolProbe={handleRunFullToolProbe}
+        onRefreshHealth={fetchHealth}
       />
 
       {/* Toolchain & One-Click Desktop Install / Run Modal */}

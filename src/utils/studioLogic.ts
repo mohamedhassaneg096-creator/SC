@@ -864,6 +864,11 @@ export function generateSmartUpdateScript(
     if (delta.needsDependencyInstall) {
       lines.push('echo [DEPS] package.json changed -> running npm install...');
       lines.push('call npm install');
+      lines.push('if errorlevel 1 (');
+      lines.push('  echo [ERROR] npm install failed. Please check the error above.');
+      lines.push('  pause');
+      lines.push('  exit /b 1');
+      lines.push(')');
     } else {
       lines.push('echo [SKIP] package.json unchanged -> skipping full npm install.');
     }
@@ -985,6 +990,36 @@ export function classifyToolProbeState(input: {
   if (!input.installed) return 'missing';
   if (input.hasError || !input.linked) return 'link_error';
   return 'connected';
+}
+
+/**
+ * Validates a Git branch name to block traversal or unexpected control characters.
+ */
+export function isSafeGitBranchName(raw: string): boolean {
+  const branch = raw.trim();
+  if (!branch || branch.length > 120) return false;
+  if (branch.includes('..') || branch.startsWith('/') || branch.endsWith('/') || branch.endsWith('.lock')) {
+    return false;
+  }
+  return /^[A-Za-z0-9._\-/]+$/.test(branch);
+}
+
+/**
+ * Verifies a relative path returned by a remote repository is strictly safe to write/delete
+ * inside the app workspace (no absolute paths, no drive letters, no `..`, no protected files).
+ */
+export function isSafeRelativeUpdatePath(rawPath: string): boolean {
+  if (!rawPath || typeof rawPath !== 'string') return false;
+  if (rawPath.includes('\0') || rawPath.includes('\r') || rawPath.includes('\n')) return false;
+  const normalized = rawPath.replace(/\\/g, '/');
+  if (normalized.startsWith('/') || /^[A-Za-z]:/.test(normalized)) return false;
+  const segments = normalized.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) return false;
+  const baseName = segments[segments.length - 1];
+  if (/^\.env(\.|$)/i.test(baseName) && baseName.toLowerCase() !== '.env.example') {
+    return false;
+  }
+  return !shouldIgnoreDeltaPath(normalized);
 }
 
 

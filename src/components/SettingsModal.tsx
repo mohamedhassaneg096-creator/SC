@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   CircleDashed,
   Copy,
+  Download,
   Film,
   Loader2,
   Plus,
@@ -151,6 +152,19 @@ export function SettingsModal({
     } catch {
       // Ignore clipboard failures in restricted contexts
     }
+  };
+
+  const handleDownloadEnvTemplate = () => {
+    const content = `# ضع مفتاحك هنا بعد علامة = ثم احفظ الملف باسم .env داخل مجلد الأداة (بجانب package.json)\n${envTemplate}\n`;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = '.env';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const handleRefreshKeyStatus = async () => {
@@ -483,22 +497,23 @@ export function SettingsModal({
                 </div>
 
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  لحماية مفتاحك من التسريب، لا يقبل المتصفح لصق المفتاح مباشرة داخل الصفحة. يُحفظ المفتاح دائماً على الخادم فقط:
+                  لا توجد خانة لكتابة مفتاح الـ API داخل الصفحة لحمايته من التسريب (بخلاف <span className="font-mono text-slate-200" dir="ltr">OpenAI Base URL</span> لأنه مجرد رابط عام وليس مفتاحاً سرياً). يُضاف المفتاح خارج الصفحة على الخادم فقط:
                 </p>
 
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
                   <div className="rounded-lg border border-white/[0.07] bg-[#131A26] p-3 space-y-1.5">
-                    <div className="font-bold text-white">1. هنا في المنصة</div>
+                    <div className="font-bold text-white">1. هنا في AI Studio</div>
                     <p className="text-slate-400 leading-relaxed">
-                      افتح <span className="text-slate-200 font-semibold">Settings ← Secrets</span> ثم أضف متغير باسم{' '}
+                      من <span className="text-slate-200 font-semibold">لوحة AI Studio الخارجية</span> (وليس زر الإعدادات داخل التطبيق)، افتح{' '}
+                      <span dir="ltr" className="inline-block whitespace-nowrap font-semibold text-slate-200">Settings → Secrets</span> وأضف{' '}
                       <span className="font-mono text-amber-300" dir="ltr">{activeEnvVarName}</span> وألصق المفتاح داخله.
                     </p>
                   </div>
 
                   <div className="rounded-lg border border-white/[0.07] bg-[#131A26] p-3 space-y-1.5">
-                    <div className="font-bold text-white">2. على جهازك (ملف .env)</div>
+                    <div className="font-bold text-white">2. على جهازك (ويندوز)</div>
                     <p className="text-slate-400 leading-relaxed">
-                      افتح ملف <span className="font-mono text-slate-200" dir="ltr">.env</span> في مجلد الأداة وألصق المفتاح بعد علامة <span className="font-mono text-white" dir="ltr">=</span> ثم أعد تشغيل الأداة.
+                      اضغط «تحميل قالب .env» وضعه داخل مجلد الأداة بجانب <span className="font-mono text-slate-200" dir="ltr">package.json</span> (باسم <span className="font-mono text-slate-200" dir="ltr">.env</span> فقط وليس <span className="font-mono text-slate-200" dir="ltr">.env.txt</span>)، وألصق المفتاح بعد <span className="font-mono text-white" dir="ltr">=</span> ثم أعد تشغيل الأداة.
                     </p>
                   </div>
                 </div>
@@ -510,7 +525,15 @@ export function SettingsModal({
                   >
                     {envTemplate}
                   </code>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleDownloadEnvTemplate}
+                      className="flex h-8 items-center gap-1.5 rounded-md border border-teal-500/35 bg-teal-500/10 px-3 text-xs font-semibold text-teal-200 hover:bg-teal-500/20 whitespace-nowrap"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>تحميل قالب .env</span>
+                    </button>
                     <button
                       type="button"
                       onClick={handleCopyEnvTemplate}
@@ -521,7 +544,7 @@ export function SettingsModal({
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
-                      <span>{copiedEnv ? 'تم النسخ' : 'نسخ قالب .env'}</span>
+                      <span>{copiedEnv ? 'تم النسخ' : 'نسخ القالب'}</span>
                     </button>
                     {onRefreshHealth && (
                       <button
@@ -616,7 +639,7 @@ export function SettingsModal({
                       className="rounded-lg border border-white/15 bg-[#131A26] px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-slate-600 focus:border-amber-500 focus:outline-none"
                     />
                     <span className="text-[11px] text-slate-500">
-                      مثال عام: <span className="font-mono" dir="ltr">https://openrouter.ai/api/v1</span> أو أي عنوان عام متوافق مع OpenAI.
+                      مثال عام: <span className="font-mono" dir="ltr">https://openrouter.ai/api/v1</span> — هذا رابط عام وليس مفتاحاً سرياً؛ مفتاح <span className="font-mono" dir="ltr">FREELLM_API_KEY</span> يُضاف في <span className="font-mono" dir="ltr">Secrets</span> أو ملف <span className="font-mono" dir="ltr">.env</span> أعلاه.
                     </span>
                   </div>
                 )}
